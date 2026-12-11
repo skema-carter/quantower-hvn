@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Quantower indicator project.
+    Target framework follows the installed platform: Quantower v1.147.14 runs on .NET 10 and its
+    TradingPlatform.BusinessLayer.dll targets .NETCoreApp v10.0. Chart painting uses System.Drawing
+    (Windows Desktop), hence net10.0-windows + UseWindowsForms.
+
+    Override the install location / version without editing this file, e.g.
+      dotnet build -p:QuantowerPath=D:\Quantower -p:QuantowerVersion=v1.148.0
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <Platforms>AnyCPU</Platforms>
+    <AssemblyName>HVNAbsorptionDetector</AssemblyName>
+    <RootNamespace>HVNAbsorptionDetector</RootNamespace>
+    <Version>0.1.0</Version>
+
+    <QuantowerPath Condition="'$(QuantowerPath)' == ''">C:\Quantower</QuantowerPath>
+    <QuantowerVersion Condition="'$(QuantowerVersion)' == ''">v1.147.14</QuantowerVersion>
+    <QuantowerBin>$(QuantowerPath)\TradingPlatform\$(QuantowerVersion)\bin</QuantowerBin>
+
+    <!-- Build straight into Quantower's custom indicator folder (same convention as the Quantower Algo template). -->
+    <OutputPath>$(QuantowerPath)\Settings\Scripts\Indicators\HVNAbsorptionDetector\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The unit test project lives in Tests\ and is built separately. -->
+    <Compile Remove="Tests\**" />
+    <None Remove="Tests\**" />
+    <EmbeddedResource Remove="Tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="TradingPlatform.BusinessLayer">
+      <HintPath>$(QuantowerBin)\TradingPlatform.BusinessLayer.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
