@@ -5,7 +5,7 @@ A Quantower indicator for CME futures (ES first). It is built in milestones:
 | Task | Scope | Status |
 |---|---|---|
 | **001 — HVN profile engine** | Builds **session** and **rolling** volume profiles from completed 1-minute bars, detects **High Volume Nodes (HVNs)**, merges them into zones and draws them. Session zones are blue, rolling zones purple. | Done; visually verified 2026-12-11 |
-| **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Implemented and unit-tested; live check pending (§12) |
+| **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Done; live-tested on ES 2026-12-12 (live bid/ask AVAILABLE) |
 | 003 — Absorption at established HVNs | Will use the Task 002 query interface and the Task 001 `ZoneInteraction` snapshots. | Not started |
 
 Out of scope everywhere so far: reversal signals, ML, order execution. Level 2 (market depth) comes in a later milestone.
@@ -143,7 +143,10 @@ The indicator measures what the provider actually delivers. It reports the resul
   - Compiles against Quantower v1.147.14 with 0 errors and 0 warnings.
   - All 126 unit tests pass (52 from Task 001, 74 new).
   - The smoke test fed real Quantower `Last` objects through the indicator's `NewLast` handler, the queue and the processor, and checked the results.
-  - **Not yet done:** subscribing to a real `Symbol` and receiving live trades on a running connection. Quantower's `Symbol.NewLast` add accessor cannot run outside the platform, so this is part of the live test in §12.
+  - **Live test in a running Quantower on ES (2026-12-12), from the §12 procedure:**
+    - The indicator received live trades, and the live bid/ask (aggressor) status was **AVAILABLE**: at least 95 % of live volume was classified.
+    - After a settings change the live counts restarted from 0 rather than doubling, so there is no duplicate subscription.
+    - After the indicator was removed from the chart, the live log lines stopped, so it unsubscribed cleanly.
 - Live order flow starts when the indicator subscribes. Trades from before the subscription are not in the live aggregates, and historical trade replay is not implemented (§11).
 - Live per-price totals are cumulative from subscription (or re-initialization) and are not reset at session boundaries. `TradeStreamProcessor.Reset()` exists for when that is needed.
 - Rolling windows follow the **trade clock**: the latest trade timestamp. In a quiet market the windows keep their last state until the next trade or an `AdvanceTime` call. The indicator does not advance the clock from the local PC clock, because the PC clock can drift relative to exchange time.
