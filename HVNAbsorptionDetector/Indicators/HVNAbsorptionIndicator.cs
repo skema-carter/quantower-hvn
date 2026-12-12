@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using HVNAbsorptionDetector.Configuration;
 using HVNAbsorptionDetector.Data;
 using HVNAbsorptionDetector.Detection;
@@ -12,10 +13,14 @@ using TradingPlatform.BusinessLayer;
 namespace HVNAbsorptionDetector.Indicators
 {
     /// <summary>
-    /// HVN Absorption Detector - Task 001: historical/live volume profile engine and HVN zones.
-    /// Uses Quantower's volume analysis (IVolumeAnalysisIndicator) for per-price volume of each bar.
-    /// Only COMPLETED bars are fed to the engine (the developing bar at offset 0 is never used), in
-    /// chronological order, through the same pipeline for history and live data.
+    /// HVN Absorption Detector.
+    /// <para>Task 001: historical/live volume profile engine and HVN zones. Uses Quantower's volume analysis
+    /// (IVolumeAnalysisIndicator) for per-price volume of each bar. Only COMPLETED bars are fed to the engine
+    /// (the developing bar at offset 0 is never used), in chronological order, through the same pipeline for
+    /// history and live data.</para>
+    /// <para>Task 002: live trade ingestion. Symbol.NewLast trades are validated and queued on the market-data
+    /// thread (<see cref="TradeIngestor"/>), then drained into a <see cref="TradeStreamProcessor"/> on the
+    /// indicator update thread, on every update including NewTick. Trade data never modifies HVN zones.</para>
     /// </summary>
     public sealed class HVNAbsorptionIndicator : Indicator, IVolumeAnalysisIndicator
     {
@@ -106,10 +111,45 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Show status / data capability", 54)]
         public bool ShowStatus { get; set; } = true;
 
+        [InputParameter("Show live trade / order-flow status", 55)]
+        public bool ShowLiveStatus { get; set; } = true;
+
+        // ------------------------------------------------------------------ Live trades (Task 002)
+        [InputParameter("Live trades: enabled", 60)]
+        public bool LiveTradesEnabled { get; set; } = true;
+
+        [InputParameter("Live trade queue capacity", 61, 1024, 4194304, 1024, 0)]
+        public int TradeQueueCapacity { get; set; } = 65536;
+
+        [InputParameter("Trade ID duplicate history", 62, 1000, 10000000, 1000, 0)]
+        public int TradeDedupCapacity { get; set; } = 50000;
+
+        [InputParameter("Aggressor AVAILABLE threshold (%)", 63, 50.0, 100.0, 0.5, 1)]
+        public double AvailableCoveragePercent { get; set; } = 95.0;
+
+        [InputParameter("Aggressor UNAVAILABLE threshold (%)", 64, 0.0, 50.0, 0.5, 1)]
+        public double UnavailableCoveragePercent { get; set; } = 1.0;
+
         // ------------------------------------------------------------------ State
+        private const int DrainBatchSize = 4096;
+
         private readonly object sync = new object();
         private readonly DataCapabilityReport capability = new DataCapabilityReport();
         private readonly HVNZoneRenderer renderer = new HVNZoneRenderer();
+
+        // Live trades. The subscription is guarded by subscriptionSync; the processor and drain buffer by sync.
+        private readonly object subscriptionSync = new object();
+        private readonly TradePrint[] drainBuffer = new TradePrint[DrainBatchSize];
+        private Symbol? subscribedSymbol;
+        private volatile bool liveSubscribed;
+        private volatile bool liveEnabled;
+        private volatile TradeIngestor? ingestor;
+        private TradeStreamProcessor? tradeProcessor;
+        private TimeSpan maxProcessingLag;
+        private bool liveCapabilityLogged;
+        private int callbackErrorLogged;
+        private volatile LiveTradeStatistics liveStats = LiveTradeStatistics.Empty;
+        private volatile CapabilityThresholds thresholds = CapabilityThresholds.Default;
 
         private HVNPipeline? pipeline;
         private TickNormalizer? normalizer;
@@ -140,7 +180,7 @@ namespace HVNAbsorptionDetector.Indicators
             : base()
         {
             Name = "HVN Absorption Detector";
-            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001: HVN profile engine).";
+            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001), with live bid/ask trade ingestion and order-flow aggregation (Task 002).";
             SeparateWindow = false;
             OnBackGround = true;
         }
@@ -157,6 +197,10 @@ namespace HVNAbsorptionDetector.Indicators
         // ------------------------------------------------------------------ Lifecycle
         protected override void OnInit()
         {
+            // Never keep a handler from a previous initialisation (settings change, reload): no duplicate subscriptions.
+            UnsubscribeLiveTrades();
+
+            Symbol? subscribeTo = null;
             lock (sync)
             {
                 lastError = null;
@@ -166,6 +210,13 @@ namespace HVNAbsorptionDetector.Indicators
                 zonesSnapshot = Array.Empty<HVNZone>();
                 status = StatusSnapshot.Empty;
                 pipeline = null;
+
+                ingestor = null;
+                tradeProcessor = null;
+                liveStats = LiveTradeStatistics.Empty;
+                maxProcessingLag = TimeSpan.Zero;
+                liveCapabilityLogged = false;
+                Interlocked.Exchange(ref callbackErrorLogged, 0);
 
                 try
                 {
@@ -182,10 +233,34 @@ namespace HVNAbsorptionDetector.Indicators
                     capability.SymbolVolumeType = symbol.VolumeType.ToString();
                     capability.VolumeAnalysisAvailability = symbol.VolumeAnalysisMetadata?.VolumeAnalysisAvailability.ToString();
                     capability.ServerSideTickDirection = symbol.HistoryMetadata?.ServerSideTickDirectionAvailable.ToString();
+
+                    var flow = BuildTradeFlowSettings();
+                    thresholds = flow.ToThresholds();
+                    capability.Thresholds = thresholds;
+                    liveEnabled = flow.LiveTradesEnabled;
+                    if (flow.LiveTradesEnabled)
+                    {
+                        tradeProcessor = new TradeStreamProcessor(flow);
+                        var factory = new TradePrintFactory(normalizer, symbol.Id ?? symbol.Name ?? string.Empty, flow.AllowNonPositivePrices);
+                        ingestor = new TradeIngestor(factory, new TradeEventQueue(flow.QueueCapacity));
+                        subscribeTo = symbol;
+                    }
                 }
                 catch (Exception ex)
                 {
                     ReportError("initialisation", ex);
+                }
+            }
+
+            if (subscribeTo != null)
+            {
+                try
+                {
+                    SubscribeLiveTrades(subscribeTo);
+                }
+                catch (Exception ex)
+                {
+                    ReportError("subscribing to live trades", ex);
                 }
             }
 
@@ -196,7 +271,10 @@ namespace HVNAbsorptionDetector.Indicators
 
         protected override void OnUpdate(UpdateArgs args)
         {
-            // Ticks only modify the developing bar, which is never part of the established profile.
+            // Live trades are drained on every update, NewTick included.
+            DrainLiveTrades();
+
+            // Completed-bar processing: ticks only modify the developing bar, which is never part of the established profile.
             if (args.Reason == UpdateReason.NewTick)
                 return;
 
@@ -210,10 +288,177 @@ namespace HVNAbsorptionDetector.Indicators
             ProcessPendingBars();
         }
 
+        /// <summary>Called by Quantower when the indicator is removed or reloaded: release market-data subscriptions.</summary>
+        protected override void OnClear()
+        {
+            UnsubscribeLiveTrades();
+            ingestor = null;
+            base.OnClear();
+        }
+
         public override void Dispose()
         {
+            UnsubscribeLiveTrades();
+            ingestor = null;
             renderer.Dispose();
             base.Dispose();
+        }
+
+        // ------------------------------------------------------------------ Live trades
+        private void SubscribeLiveTrades(Symbol symbol)
+        {
+            lock (subscriptionSync)
+            {
+                if (subscribedSymbol != null)
+                    subscribedSymbol.NewLast -= OnNewLast;
+
+                symbol.NewLast += OnNewLast;
+                subscribedSymbol = symbol;
+                liveSubscribed = true;
+            }
+        }
+
+        /// <summary>Idempotent: safe to call any number of times, from OnInit, OnClear and Dispose.</summary>
+        private void UnsubscribeLiveTrades()
+        {
+            lock (subscriptionSync)
+            {
+                var s = subscribedSymbol;
+                subscribedSymbol = null;
+                liveSubscribed = false;
+                if (s != null)
+                {
+                    try
+                    {
+                        s.NewLast -= OnNewLast;
+                    }
+                    catch (Exception ex)
+                    {
+                        ReportError("unsubscribing from live trades", ex);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Market-data thread. Only validates, normalizes and enqueues (see <see cref="TradeIngestor"/>); never touches
+        /// the processor, zones or chart state, and never throws back into the platform.
+        /// </summary>
+        private void OnNewLast(Symbol symbol, Last last)
+        {
+            var ing = ingestor;
+            if (ing == null || last == null)
+                return;
+
+            try
+            {
+                ing.Ingest(last.Price, last.Size, last.Time, MapAggressor(last.AggressorFlag), last.TradeId, DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                ing.RecordCallbackError();
+                if (Interlocked.Exchange(ref callbackErrorLogged, 1) == 0)
+                    ReportError("receiving live trades", ex);
+            }
+        }
+
+        /// <summary>Maps by name (values verified for v1.147.14: None, Buy, Sell, NotSet). Never infers a side.</summary>
+        private static ProviderAggressorFlag MapAggressor(AggressorFlag flag)
+        {
+            switch (flag)
+            {
+                case AggressorFlag.Buy:
+                    return ProviderAggressorFlag.Buy;
+                case AggressorFlag.Sell:
+                    return ProviderAggressorFlag.Sell;
+                case AggressorFlag.None:
+                    return ProviderAggressorFlag.None;
+                case AggressorFlag.NotSet:
+                    return ProviderAggressorFlag.NotSet;
+                default:
+                    return ProviderAggressorFlag.Unrecognized;
+            }
+        }
+
+        /// <summary>
+        /// Indicator update thread. Moves queued trades into the processor in arrival order. The work per call is
+        /// bounded by the queue capacity; anything that arrives meanwhile is drained on the next update.
+        /// </summary>
+        private void DrainLiveTrades()
+        {
+            var ing = ingestor;
+            if (ing == null)
+                return;
+
+            lock (sync)
+            {
+                var proc = tradeProcessor;
+                if (proc == null || !ReferenceEquals(ing, ingestor))
+                    return;
+
+                try
+                {
+                    var queue = ing.Queue;
+                    int budget = queue.Capacity;
+                    int processed = 0;
+                    TimeSpan lag = TimeSpan.Zero;
+                    DateTime now = DateTime.UtcNow;
+
+                    while (processed < budget)
+                    {
+                        int n = queue.Drain(drainBuffer);
+                        if (n == 0)
+                            break;
+
+                        if (processed == 0 && drainBuffer[0].ReceivedAtUtc != default)
+                        {
+                            lag = now - drainBuffer[0].ReceivedAtUtc; // oldest trade of this drain
+                            if (lag < TimeSpan.Zero)
+                                lag = TimeSpan.Zero;
+                        }
+
+                        for (int i = 0; i < n; i++)
+                            proc.Process(in drainBuffer[i]);
+
+                        Array.Clear(drainBuffer, 0, n);
+                        processed += n;
+                    }
+
+                    if (processed == 0)
+                        return;
+
+                    if (lag > maxProcessingLag)
+                        maxProcessingLag = lag;
+
+                    var stats = LiveTradeStatistics.From(
+                        ing.ReadCounters(), proc.Statistics, proc.GlobalTotals, proc.GetAllWindowStats(),
+                        queue.Count, queue.Capacity, queue.HighWaterMark, lag, maxProcessingLag);
+                    capability.UpdateLive(stats);
+                    liveStats = stats;
+                    LogLiveCapabilityOnce();
+                }
+                catch (Exception ex)
+                {
+                    ReportError("processing live trades", ex);
+                }
+            }
+        }
+
+        private void LogLiveCapabilityOnce()
+        {
+            if (liveCapabilityLogged || capability.LiveAggressorStatus == CapabilityStatus.Unknown)
+                return;
+            liveCapabilityLogged = true;
+
+            string symbolName = Symbol?.Name ?? "?";
+            var s = capability.Live;
+            Log($"[{Name}] {symbolName}: {capability.LiveSummary()}");
+            Log(string.Format(CultureInfo.InvariantCulture,
+                "[{0}] {1}: live trades received={2}, processed={3}, buy={4}, sell={5}, unknown={6}, without trade id={7}, duplicates={8}, out-of-order={9}, invalid={10}, queue overflows={11}",
+                Name, symbolName, s.TradesReceived, s.ProcessedTrades, s.BuyTrades, s.SellTrades, s.UnknownTrades,
+                s.TradesWithoutId, s.DuplicateTrades, s.OutOfOrderTrades, s.InvalidTrades, s.QueueOverflows));
+            foreach (var w in capability.GetLiveWarnings())
+                Log($"[{Name}] {symbolName}: WARNING {w}");
         }
 
         // ------------------------------------------------------------------ Engine feed
@@ -332,6 +577,16 @@ namespace HVNAbsorptionDetector.Indicators
                 ShowStatus = ShowStatus,
             }.Normalized();
 
+        private TradeFlowSettings BuildTradeFlowSettings()
+            => new TradeFlowSettings
+            {
+                LiveTradesEnabled = LiveTradesEnabled,
+                QueueCapacity = TradeQueueCapacity,
+                DeduplicationCapacity = TradeDedupCapacity,
+                AvailableCoverage = AvailableCoveragePercent / 100.0,
+                UnavailableCoverage = UnavailableCoveragePercent / 100.0,
+            }.Normalized();
+
         // ------------------------------------------------------------------ Reporting
         private StatusSnapshot BuildStatus(HVNPipeline p)
         {
@@ -358,7 +613,7 @@ namespace HVNAbsorptionDetector.Indicators
                 warningsFrom = lines.Count;
             }
 
-            foreach (var w in capability.GetWarnings().Take(4))
+            foreach (var w in capability.GetHistoricalWarnings().Take(4))
                 lines.Add("! " + w);
 
             return new StatusSnapshot(lines, warningsFrom);
@@ -373,8 +628,71 @@ namespace HVNAbsorptionDetector.Indicators
             string symbolName = Symbol?.Name ?? "?";
             Log($"[{Name}] {symbolName}: {capability.AggressorSummary()}");
             Log($"[{Name}] {symbolName}: volume type={capability.SymbolVolumeType ?? "?"}, VA availability={capability.VolumeAnalysisAvailability ?? "?"}, server-side tick direction={capability.ServerSideTickDirection ?? "?"}, level step={Math.Max(1, capability.LevelStepTicks)} tick(s)");
-            foreach (var w in capability.GetWarnings())
+            foreach (var w in capability.GetHistoricalWarnings())
                 Log($"[{Name}] {symbolName}: WARNING {w}");
+        }
+
+        /// <summary>Live status lines and live warnings, built from immutable snapshots (paint thread).</summary>
+        private void BuildLiveStatusLines(List<string> lines, List<string> warnings)
+        {
+            var c = CultureInfo.InvariantCulture;
+            var s = liveStats;
+            var th = thresholds;
+            var ing = ingestor;
+            long received = ing?.ReadCounters().Received ?? s.TradesReceived;
+
+            bool? connected = null;
+            string connectionState = "unknown";
+            try
+            {
+                var connection = Symbol?.Connection;
+                if (connection != null)
+                {
+                    connectionState = connection.State.ToString();
+                    connected = connection.State == ConnectionState.Connected;
+                }
+            }
+            catch
+            {
+                // connection state is informational only
+            }
+
+            var feed = LiveTradeStatistics.DetermineFeedState(liveEnabled, liveSubscribed, connected, received);
+            switch (feed)
+            {
+                case LiveFeedState.Disabled:
+                    lines.Add("Live trades: OFF (disabled in settings)");
+                    return;
+                case LiveFeedState.NotSubscribed:
+                    lines.Add("Live trades: NOT SUBSCRIBED");
+                    return;
+                case LiveFeedState.Disconnected:
+                    lines.Add(string.Format(c, "Live trades: DISCONNECTED (connection {0}) | {1:N0} received before", connectionState, received));
+                    break;
+                case LiveFeedState.WaitingForTrades:
+                    lines.Add(string.Format(c, "Live trades: SUBSCRIBED, waiting for first trade (connection {0})", connectionState));
+                    return;
+                default:
+                    lines.Add(string.Format(c, "Live trades: RECEIVING | {0:N0} received, {1:N0} processed | queue {2:N0}/{3:N0} (peak {4:N0}) | lag {5:0} ms",
+                        received, s.ProcessedTrades, s.QueueDepth, s.QueueCapacity, s.QueueHighWaterMark, s.LastProcessingLag.TotalMilliseconds));
+                    break;
+            }
+
+            if (s.ProcessedTrades == 0)
+                return;
+
+            lines.Add(s.AggressorSummary(th));
+            lines.Add(string.Format(c, "Live totals: vol {0:N0} | buy {1:N0} sell {2:N0} unknown {3:N0} | delta {4:+#,0;-#,0;0}",
+                s.TotalVolume, s.BuyVolume, s.SellVolume, s.UnknownVolume, s.Delta));
+
+            var shown = s.Windows.Where(w => w.Window == TradeWindows.FiveSeconds || w.Window == TradeWindows.SixtySeconds).ToList();
+            if (shown.Count > 0)
+            {
+                lines.Add("Live flow " + string.Join(" | ", shown.Select(w => string.Format(c, "{0:0}s: vol {1:N0} delta {2:+#,0;-#,0;0} ({3} lvls)",
+                    w.Window.TotalSeconds, w.Totals.TotalVolume, w.Totals.Delta, w.UniquePriceLevels))));
+            }
+
+            warnings.AddRange(s.GetWarnings(th).Take(4));
         }
 
         private void ReportError(string stage, Exception ex)
@@ -429,18 +747,31 @@ namespace HVNAbsorptionDetector.Indicators
                 {
                     var s = status;
                     var lines = new List<string>();
+                    var liveLines = new List<string>();
+                    var liveWarnings = new List<string>();
+                    if (ShowLiveStatus)
+                        BuildLiveStatusLines(liveLines, liveWarnings);
+
                     int warningsFrom;
                     if (!volumeAnalysisLoaded)
                     {
                         int pct = HistoricalData?.VolumeAnalysisCalculationProgress?.ProgressPercent ?? 0;
                         lines.Add(string.Format(CultureInfo.InvariantCulture, "HVN | loading volume analysis... {0}%", pct));
+                        lines.AddRange(liveLines);
                         warningsFrom = lines.Count;
                     }
                     else
                     {
-                        lines.AddRange(s.Lines);
-                        warningsFrom = s.WarningsFrom;
+                        for (int i = 0; i < s.WarningsFrom && i < s.Lines.Count; i++)
+                            lines.Add(s.Lines[i]);
+                        lines.AddRange(liveLines);
+                        warningsFrom = lines.Count;
+                        for (int i = s.WarningsFrom; i < s.Lines.Count; i++)
+                            lines.Add(s.Lines[i]);
                     }
+
+                    foreach (var w in liveWarnings)
+                        lines.Add("! " + w);
 
                     var error = lastError;
                     if (error != null)

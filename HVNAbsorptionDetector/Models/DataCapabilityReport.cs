@@ -17,13 +17,27 @@ namespace HVNAbsorptionDetector.Models
     /// Accumulates what the data provider actually delivered, so missing capabilities are reported
     /// explicitly instead of being silently assumed.
     /// </summary>
+    /// <remarks>
+    /// Two independent sections that are never summed:
+    /// <list type="bullet">
+    /// <item><b>Historical</b> (bar level): completed bars' volume analysis, recorded with <see cref="RecordBar"/>.</item>
+    /// <item><b>Live</b> (trade level): Symbol.NewLast trades since subscription, as a <see cref="LiveTradeStatistics"/>
+    /// snapshot set with <see cref="UpdateLive"/>.</item>
+    /// </list>
+    /// </remarks>
     public sealed class DataCapabilityReport
     {
-        /// <summary>Classified share of volume at or above which aggressor data counts as available.</summary>
+        /// <summary>Default classified share of volume at or above which aggressor data counts as available.</summary>
         public const double AvailableCoverage = 0.95;
 
-        /// <summary>Classified share of volume below which aggressor data counts as unavailable.</summary>
+        /// <summary>Default classified share of volume below which aggressor data counts as unavailable.</summary>
         public const double UnavailableCoverage = 0.01;
+
+        /// <summary>Thresholds used for both the historical and the live status.</summary>
+        public CapabilityThresholds Thresholds { get; set; } = CapabilityThresholds.Default;
+
+        /// <summary>Latest live trade statistics (Empty until the first update).</summary>
+        public LiveTradeStatistics Live { get; private set; } = LiveTradeStatistics.Empty;
 
         public int BarsProcessed { get; private set; }
         public int BarsWithoutLevels { get; private set; }
@@ -51,12 +65,18 @@ namespace HVNAbsorptionDetector.Models
             {
                 if (BarsProcessed == 0 || TotalVolume <= 0)
                     return CapabilityStatus.Unknown;
-                double c = AggressorCoverage;
-                if (c >= AvailableCoverage) return CapabilityStatus.Available;
-                if (c < UnavailableCoverage) return CapabilityStatus.Unavailable;
-                return CapabilityStatus.Partial;
+                return (Thresholds ?? CapabilityThresholds.Default).Classify(AggressorCoverage);
             }
         }
+
+        /// <summary>Live (trade-level) aggressor status; independent of the historical status.</summary>
+        public CapabilityStatus LiveAggressorStatus => Live.GetAggressorStatus(Thresholds ?? CapabilityThresholds.Default);
+
+        public void UpdateLive(LiveTradeStatistics live) => Live = live ?? throw new ArgumentNullException(nameof(live));
+
+        public string LiveSummary() => Live.AggressorSummary(Thresholds ?? CapabilityThresholds.Default);
+
+        public IReadOnlyList<string> GetLiveWarnings() => Live.GetWarnings(Thresholds ?? CapabilityThresholds.Default);
 
         public void RecordBar(ProfileBarData bar)
         {
@@ -93,6 +113,7 @@ namespace HVNAbsorptionDetector.Models
             LevelStepTicks = 0;
             hasOrigin = false;
             origin = 0;
+            Live = LiveTradeStatistics.Empty;
         }
 
         public string AggressorSummary()
@@ -101,18 +122,26 @@ namespace HVNAbsorptionDetector.Models
             switch (AggressorStatus)
             {
                 case CapabilityStatus.Available:
-                    return $"Bid/ask (aggressor) volume: AVAILABLE ({pct}% classified)";
+                    return $"Historical bid/ask (aggressor) volume: AVAILABLE ({pct}% classified)";
                 case CapabilityStatus.Partial:
-                    return $"Bid/ask (aggressor) volume: PARTIAL ({pct}% classified) - buy/sell/delta incomplete";
+                    return $"Historical bid/ask (aggressor) volume: PARTIAL ({pct}% classified) - buy/sell/delta incomplete";
                 case CapabilityStatus.Unavailable:
-                    return "Bid/ask (aggressor) volume: NOT AVAILABLE from provider - HVNs use total volume only; buy/sell/delta are zero";
+                    return "Historical bid/ask (aggressor) volume: NOT AVAILABLE from provider - HVNs use total volume only; buy/sell/delta are zero";
                 default:
-                    return "Bid/ask (aggressor) volume: unknown (no volume processed yet)";
+                    return "Historical bid/ask (aggressor) volume: unknown (no volume processed yet)";
             }
         }
 
-        /// <summary>Human-readable list of missing or degraded capabilities. Empty when everything is present.</summary>
+        /// <summary>Historical and live warnings (historical first). Empty when everything is present.</summary>
         public IReadOnlyList<string> GetWarnings()
+        {
+            var w = new List<string>(GetHistoricalWarnings());
+            w.AddRange(GetLiveWarnings());
+            return w;
+        }
+
+        /// <summary>Missing or degraded capabilities of the historical (bar-level) data.</summary>
+        public IReadOnlyList<string> GetHistoricalWarnings()
         {
             var w = new List<string>();
             var status = AggressorStatus;

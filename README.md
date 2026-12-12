@@ -1,8 +1,14 @@
-# HVN Absorption Detector — Task 001: HVN Profile Engine
+# HVN Absorption Detector
 
-A Quantower indicator that builds **session** and **rolling** volume profiles from completed 1-minute bars, detects **High Volume Nodes (HVNs)**, merges them into zones, and draws them on the chart. Session zones are blue and rolling zones are purple.
+A Quantower indicator for CME futures (ES first). It is built in milestones:
 
-Task 001 covers only the profile engine, HVN detection and visualization. Absorption detection, reversal signals, ML and order execution are out of scope and come in Task 002 and later.
+| Task | Scope | Status |
+|---|---|---|
+| **001 — HVN profile engine** | Builds **session** and **rolling** volume profiles from completed 1-minute bars, detects **High Volume Nodes (HVNs)**, merges them into zones and draws them. Session zones are blue, rolling zones purple. | Done; visually verified 2026-12-11 |
+| **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Implemented and unit-tested; live check pending (§12) |
+| 003 — Absorption at established HVNs | Will use the Task 002 query interface and the Task 001 `ZoneInteraction` snapshots. | Not started |
+
+Out of scope everywhere so far: reversal signals, ML, order execution. Level 2 (market depth) comes in a later milestone.
 
 ---
 
@@ -59,8 +65,19 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Show retired zones | on | Draw zones that are no longer active (dotted, faded), from establishment to retirement. |
 | Show zone labels | on | Label at the right end: `S/R peak RV x P y`. |
 | Show status / data capability | on | Status lines at the top-left: bar count, zone counts, session template, data-capability warnings. |
+| Show live trade / order-flow status | on | Adds the live-trade lines to the status block (§10.7). Only works while *Show status* is on. |
+| Live trades: enabled | on | Subscribe to `Symbol.NewLast` and run the Task 002 trade pipeline. Off = no subscription at all. |
+| Live trade queue capacity | 65 536 | Maximum number of trades waiting between the market-data thread and the indicator update. Trades that arrive when it is full are dropped **and counted** as overflow. |
+| Trade ID duplicate history | 50 000 | Number of recent distinct trade ids remembered for duplicate detection. |
+| Aggressor AVAILABLE threshold (%) | 95 | Classified share of volume at or above which bid/ask data counts as AVAILABLE. Applies to both the historical and the live status. |
+| Aggressor UNAVAILABLE threshold (%) | 1 | Classified share of volume below which bid/ask data counts as UNAVAILABLE. |
 
-Hard-coded, documented defaults that are not exposed in the UI: volume epsilon ε = 1 contract, and 500 retired zones kept per source.
+Hard-coded, documented defaults that are not exposed in the UI:
+- Volume epsilon ε = 1 contract, and 500 retired zones kept per source.
+- Rolling trade windows of 1, 5, 15, 30 and 60 s. They are configurable in `TradeFlowSettings.RollingWindows`, up to 16 windows.
+- At most 1 048 576 trades held for window expiry (`MaxWindowEntries`).
+- 20 live trades are needed before the live bid/ask status leaves UNKNOWN (`MinimumTradesForStatus`).
+- Zero and negative prices are rejected (`AllowNonPositivePrices = false`).
 
 ## 4. HVN detection methodology
 
@@ -87,12 +104,14 @@ The session **POC** is the level with the highest total volume. Ties go to the l
 
 ## 5. Established-HVN protection (no look-ahead)
 
-- Only **completed** bars are used. The indicator reads history from offset 1 (from the end) and never reads the developing bar at offset 0. `NewTick` updates are ignored.
+- Only **completed** bars are used. The indicator reads history from offset 1 (from the end) and never reads the developing bar at offset 0.
+- `NewTick` updates do only one thing: drain the live trade queue (Task 002). Bar processing still runs only on `NewBar`/`HistoricalBar` updates, so it does not run on every trade.
+- Live trade data **never** changes HVN zones, their boundaries or their lifecycle. It goes into a separate processor.
 - Bars must arrive in strict chronological order. The engines, the pipeline and the tracker all reject older or repeated bars.
 - Historical bars are replayed through `HVNPipeline.ProcessCompletedBar` one at a time. This is the same call live bars use, so history and live follow identical rules.
 - `CreatedAt`, `LastUpdatedAt` and `EstablishedAt` are **bar close times**. A zone is established only after `ConfirmationBars` consecutive detections, and `EstablishedAt` is the close of the confirming bar. It never depends on a later bar. On the chart, a zone is drawn starting at `EstablishedAt`.
 - `HVNZone` is an immutable record: each update creates a new instance, so a snapshot that has been handed out never changes.
-- **Interaction groundwork (Task 002):**
+- **Interaction groundwork (for Task 003):**
   - `HVNZoneTracker.BeginInteraction(id, t)` only works if the zone `IsEstablishedAsOf(t)`. It returns a frozen `ZoneSnapshot` and locks the zone.
   - While locked, new detections are parked and session resets are deferred. The tracker never changes the zone's boundaries.
   - `EndInteraction` applies the parked update.
@@ -111,10 +130,23 @@ The indicator measures what the provider actually delivers. It reports the resul
 - Bars with no volume analysis data are skipped and counted. The newest completed bar is retried once before it is skipped.
 - Off-grid price levels are rounded and counted. A level step coarser than 1 tick is reported.
 - The status line also shows the symbol's volume type (contracts vs ticks), the provider's `VolumeAnalysisAvailability`, and `ServerSideTickDirectionAvailable`.
+- **Historical and live statistics are separate.**
+  - `DataCapabilityReport` keeps the bar-level (historical) section described above.
+  - It also keeps a live trade-level section (`LiveTradeStatistics`, §10.6).
+  - The two are never summed. Historical bar volume and live trade volume overlap in time, because live trades end up inside completed bars, so summing them would double-count.
+  - The historical summary line is labelled *Historical bid/ask*, and the live one *Live bid/ask*.
 
 ## 7. Known limitations
 
-- **Verification status.** The project compiles against the installed API with no errors or warnings, and the unit tests pass. A smoke test ran the built DLL against real Quantower types. The full manual ES procedure in §8 was completed and verified in a running Quantower on 2026-12-11.
+- **Verification status, Task 001.** The project compiles against the installed API with no errors or warnings, and the unit tests pass. A smoke test ran the built DLL against real Quantower types. The full manual ES procedure in §8 was completed and verified in a running Quantower on 2026-12-11.
+- **Verification status, Task 002.**
+  - Compiles against Quantower v1.147.14 with 0 errors and 0 warnings.
+  - All 126 unit tests pass (52 from Task 001, 74 new).
+  - The smoke test fed real Quantower `Last` objects through the indicator's `NewLast` handler, the queue and the processor, and checked the results.
+  - **Not yet done:** subscribing to a real `Symbol` and receiving live trades on a running connection. Quantower's `Symbol.NewLast` add accessor cannot run outside the platform, so this is part of the live test in §12.
+- Live order flow starts when the indicator subscribes. Trades from before the subscription are not in the live aggregates, and historical trade replay is not implemented (§11).
+- Live per-price totals are cumulative from subscription (or re-initialization) and are not reset at session boundaries. `TradeStreamProcessor.Reset()` exists for when that is needed.
+- Rolling windows follow the **trade clock**: the latest trade timestamp. In a quiet market the windows keep their last state until the next trade or an `AdvanceTime` call. The indicator does not advance the clock from the local PC clock, because the PC clock can drift relative to exchange time.
 - Historical buy/sell classification depends on the connection's tick history. Some feeds infer it or do not supply it.
 - The session schedule is a daily time window. Exchange holidays and early closes are not modelled: those sessions simply contain fewer bars. Weekend gaps are handled naturally.
 - The last completed bar of a closed market is only included once the next bar exists, because offset 0 is always treated as developing.
@@ -123,7 +155,7 @@ The indicator measures what the provider actually delivers. It reports the resul
 - Tooltips depend on the chart repainting when the mouse moves.
 - Settings changes re-initialize the indicator and replay the full history.
 
-## 8. Manual test procedure (ES)
+## 8. Manual test procedure (ES) — Task 001
 
 1. Build (§2) and confirm the DLL exists in `C:\Quantower\Settings\Scripts\Indicators\HVNAbsorptionDetector\`.
 2. Open an ES front-month chart, 1-minute, with at least 2–3 days of history, and add the indicator.
@@ -154,11 +186,243 @@ HVNAbsorptionDetector/
   HVNAbsorptionDetector.csproj      Quantower indicator (net10.0-windows)
   Indicators/HVNAbsorptionIndicator.cs   Quantower integration: IVolumeAnalysisIndicator, inputs, feed, painting
   Data/            TickNormalizer, ProfileBarData, VolumeProfileEngine (+ Session/Rolling engines)
-  Models/          HVNZone, VolumeProfile, VolumeDistribution, ProfileType, DataCapabilityReport
+                   Task 002: TradePrint (+ factory, AggressorSide), TradeIngestor, TradeEventQueue,
+                   TradeDeduplicator, TradeStreamProcessor, OrderFlow (totals, windows, IOrderFlowQuery)
+  Models/          HVNZone, VolumeProfile, VolumeDistribution, ProfileType, DataCapabilityReport,
+                   LiveTradeStatistics (+ CapabilityThresholds, LiveFeedState)
   Detection/       HVNDetector, HVNZoneMerger, HVNZoneTracker, HVNPipeline, DetectionTypes
-  Configuration/   HVNSettings, SessionDefinition (schedule + ES/NQ/GC templates)
+  Configuration/   HVNSettings, SessionDefinition (schedule + ES/NQ/GC templates), TradeFlowSettings
   Visualization/   HVNZoneRenderer (GDI+/Quantower), ZoneDisplaySelector (pure)
   Tests/           xUnit tests (pure code only; no Quantower needed)
 ```
 
 Everything outside `Indicators/` and `Visualization/HVNZoneRenderer.cs` is plain C# with no Quantower or System.Drawing dependency, so it can be reused or ported, for example to Python research code.
+
+---
+
+## 10. Live trade processing (Task 002)
+
+### 10.1 Data flow and threads
+
+```
+Quantower market-data thread                  Indicator update thread (OnUpdate, every reason incl. NewTick)
+---------------------------------             -------------------------------------------------------------
+Symbol.NewLast(Symbol, Last)                  DrainLiveTrades()   [under the indicator's existing lock]
+  -> OnNewLast                                   TradeEventQueue.Drain (batches of 4096, arrival order)
+  -> TradeIngestor.Ingest                        -> TradeStreamProcessor.Process (dedup, totals, per price, windows)
+       validate + normalize -> TradePrint        -> LiveTradeStatistics snapshot (immutable, volatile)
+       count rejects (Interlocked)
+       TradeEventQueue.TryEnqueue (bounded)   Paint thread: reads only immutable snapshots
+```
+
+- The callback does no aggregation. It does not touch zones or chart state, and it never throws back into the platform: exceptions are caught and counted.
+- The processor is single-threaded. It is used only inside the indicator's existing `sync` lock, the same lock that protects completed-bar processing.
+- Each update drains at most one queue's worth of trades (the queue capacity). Trades that arrive during the drain are processed on the next update.
+- Chart rendering reads `LiveTradeStatistics` and zone snapshots, which are immutable. Painting never waits for trade processing.
+
+### 10.2 Subscription lifecycle
+
+| Event | Action |
+|---|---|
+| `OnInit` | First **unsubscribes** any earlier handler, then builds new ingestor and processor objects, then subscribes `Symbol.NewLast`. Re-initialization therefore never leaves two handlers attached. |
+| `OnClear` (indicator removed or reloaded; this is the hook the official Quantower examples use to unsubscribe) | Unsubscribes and releases the ingestor. |
+| `Dispose` | Unsubscribes again (idempotent) and releases the ingestor. |
+
+The subscribed `Symbol` instance is remembered, so the handler is always removed from the same object it was added to. Level 2 is not subscribed.
+
+### 10.3 Trade model and mapping (`Data/TradePrint.cs`)
+
+`TradePrint` is an immutable **struct**, so queueing and aggregating trades does not allocate one object per trade. Its fields are: `TimestampUtc`, `Price`, `TickIndex`, `Quantity`, `AggressorSide`, `TradeId`, `SymbolId` and `SequenceNumber`. Diagnostic fields: `ProviderFlag`, `ReceivedAtUtc` and `IsOffGrid`.
+
+| Quantower `AggressorFlag` (verified values) | `AggressorSide` |
+|---|---|
+| `Buy` (1) | `Buy` |
+| `Sell` (2) | `Sell` |
+| `None` (0) | `Unknown` |
+| `NotSet` (3), the platform's default when a provider leaves the flag empty | `Unknown` |
+| any other value | `Unknown`, counted as *unrecognised aggressor flag* |
+
+- Aggressor direction is **never** inferred from price or tick direction.
+- Unknown trades are kept. They count in total volume, never in buy, sell or delta.
+- The indicator maps the flag by name, not by numeric cast.
+- **Price:** normalized with the existing `TickNormalizer` (round half away from zero). Off-grid prices are rounded and counted.
+- **Rejected and counted per reason:**
+  - Price: NaN or ∞, ≤ 0, or too large to index.
+  - Quantity: NaN or ∞, or ≤ 0.
+  - Timestamp: unset, before 2000-01-01, or more than 1 day ahead of the local receive clock.
+- **Trade id:** an empty or whitespace id is treated as *missing*.
+
+### 10.4 Timestamps and time zones
+
+- `TradePrint.TimestampUtc` is the provider's `Last.Time`, and its **tick count is preserved exactly**. Only the `DateTime.Kind` is set to `Utc`. No time-zone shift is ever applied.
+- This matches Quantower. Its own `new HistoryItemLast(last)` reads `Last.Time` ticks as UTC whatever their `Kind`. This was verified against v1.147.14 for both `Unspecified` and `Local`. So live trades and Quantower tick history share one clock.
+- Timestamps marked `Local` are counted and reported, because they are suspicious.
+- Conversion to the chart's time zone happens only for display, as in Task 001.
+- `ReceivedAtUtc` is the local PC clock at receipt. It is used only for processing-lag metrics, never for windows.
+
+### 10.5 Queue, duplicates, ordering
+
+- **Queue (`TradeEventQueue`)**
+  - A fixed ring buffer, allocated once, guarded by a lock that is held only for a struct copy.
+  - Each accepted trade gets the next `SequenceNumber` inside the lock, so sequence order = dequeue order = arrival order.
+  - **Overflow policy:** when the queue is full, the *new* trade is rejected and counted. Queued trades are never overwritten.
+  - The queue can never grow beyond its capacity.
+- **Duplicates (`TradeDeduplicator`)**
+  - Keyed on `TradeId` only, compared ordinally, with a bounded FIFO history (default 50 000 ids).
+  - Trades are **never** treated as duplicates because time, price and size match: separate executions legitimately share those.
+  - Trades without an id are never deduplicated. They are counted as *without trade id*.
+  - If more than 5 % of trades are rejected as duplicates, a warning says the provider's ids may not be unique.
+- **Out-of-order timestamps**
+  - Detection: a trade's timestamp is earlier than the latest one already processed.
+  - These trades are counted, and the maximum lateness is recorded.
+  - They are processed in arrival order, deterministically:
+    - Always added to the global and per-price totals.
+    - Added to each rolling window whose range still contains their original timestamp. They enter at the current clock time, so they expire one window length after their arrival.
+    - A trade older than every window joins none, and is counted.
+  - The window clock never moves backwards.
+
+### 10.6 Aggregation (`Data/TradeStreamProcessor.cs`)
+
+- **Global totals:** trade count; total, buy, sell and unknown volume; `Delta = Buy − Sell`; `ClassifiedVolume = Buy + Sell`; `AggressorCoverage = Classified / Total` (0 when there is no volume).
+- **Per price level** (cumulative since subscription): tick index; total, buy, sell and unknown volume; delta; buy, sell and unknown trade counts.
+- **Rolling windows** (1, 5, 15, 30 and 60 s by default), each with: total, buy, sell and unknown volume; delta; trade count; number of unique price levels; and per-price data.
+  - A trade belongs to window *L* while `clock − L < t ≤ clock`. A trade exactly *L* old has expired.
+  - The clock is the latest trade time, or a later time given to `AdvanceTime`.
+- **Efficiency**
+  - All windows share one ring buffer of compact entries, and each window keeps the ring index of its oldest trade.
+  - Adding a trade costs O(windows). Each trade is expired at most once per window, and history is never rescanned.
+  - Per-window, per-price tables drop a level when its last trade expires. Subtraction is exact, and fractional sizes cannot drift.
+  - Memory is bounded by `MaxWindowEntries`. Reaching it evicts the oldest entry early and counts a *window eviction*.
+- **Queries for Task 003 (`IOrderFlowQuery`)**
+  - `GetVolumeAtPrice`, `GetBuyVolumeAtPrice`, `GetSellVolumeAtPrice`, `GetDeltaAtPrice` (tickIndex, window).
+  - `GetVolumeInPriceRange`, `GetBuyVolumeInPriceRange`, `GetSellVolumeInPriceRange`, `GetDeltaInPriceRange` (lowerTick, upperTick, window). The range is inclusive.
+  - Building blocks: `GetFlowAtPrice`, `GetFlowInPriceRange` and `GetWindowStats`.
+  - Cumulative variants: `GetCumulativeFlowAtPrice`, `GetCumulativeFlowInPriceRange` and `GetCumulativeLevels`.
+  - Asking for a window that is not configured throws `ArgumentException`.
+  - No absorption scoring is implemented.
+
+### 10.7 Live data-quality reporting
+
+`LiveTradeStatistics` (immutable snapshot, stored in `DataCapabilityReport.Live`) tracks:
+- **Counts:** trades received, valid and invalid (by reason); buy-, sell- and unknown-classified trades.
+- **Volume:** total and classified live volume, and aggressor coverage.
+- **Problems:** duplicates, trades without id, out-of-order trades (with max lateness), trades late beyond all windows, queue overflows, window evictions, unrecognised flags, Local-kind timestamps, off-grid prices, sequence violations and callback errors.
+- **Timing and queue:** last received and last processed trade timestamps; current queue depth, capacity and peak; last and maximum processing lag.
+
+**Live bid/ask status** (thresholds configurable, §3):
+
+| Status | Rule |
+|---|---|
+| UNKNOWN | Fewer than 20 live trades processed, or no volume |
+| AVAILABLE | ≥ 95 % of live volume classified |
+| PARTIAL | Between the two thresholds |
+| UNAVAILABLE | < 1 % classified |
+
+**Feed state is reported separately**, so a dead feed is never mistaken for a quiet market:
+
+| Feed state | Meaning |
+|---|---|
+| OFF | Disabled in the settings |
+| NOT SUBSCRIBED | No handler attached |
+| DISCONNECTED | The symbol's `Connection.State` is not `Connected`, even if trades arrived earlier |
+| SUBSCRIBED, waiting for first trade | Connected, nothing traded yet |
+| RECEIVING | At least one trade received |
+
+Chart status lines (when *Show live trade / order-flow status* is on):
+```
+Live trades: RECEIVING | 12,345 received, 12,340 processed | queue 0/65,536 (peak 37) | lag 1 ms
+Live bid/ask (aggressor): AVAILABLE (99.8% of volume classified)
+Live totals: vol 34,567 | buy 17,000 sell 17,500 unknown 67 | delta -500
+Live flow 5s: vol 120 delta +14 (6 lvls) | 60s: vol 1,530 delta -42 (12 lvls)
+! <live warnings, if any>
+```
+- The Event log gets one summary when the live status first leaves UNKNOWN.
+- That summary includes the live bid/ask status, the trade counters and any live warnings.
+
+## 11. Historical trade data (investigation; not implemented)
+
+- **API:** `Symbol.GetTickHistory(HistoryType, DateTime from, DateTime to)`. With `HistoryType.Last` it returns `HistoricalData` whose items are `HistoryItemLast`. Each item has `Price`, `Volume`, `AggressorFlag`, `TickDirection`, `Buyer`, `Seller`, and `TimeLeft` (UTC). All of this was verified by reflection.
+- **No `TradeId`** in `HistoryItemLast`. Historical trades therefore cannot be deduplicated against live trades by id.
+- Whether a connection serves tick history at all is listed in `HistoryMetadata.AllowedHistoryTypesHistoryAggregationTick`. Whether it fills `AggressorFlag` in that history depends on the provider.
+- **Not tested.** No live connection was available to this build, so historical replay is **not claimed to work**.
+- **Recommended design for a later milestone:**
+  - An `IHistoricalTradeSource` reads `HistoryItemLast` items and maps them through the same `TradePrintFactory`, with `tradeId: null`.
+  - It feeds a **separate** processor instance or a clearly separated time range.
+  - The boundary is the timestamp of the first live trade, *T*. Historical trades are used only while `t < T`, and live trades from `T` on.
+  - Trades at exactly `T` cannot be matched across the two sources without ids. The replay should report how many historical trades share the boundary timestamp, instead of guessing.
+  - Historical coverage goes into its own statistics and is never added to the live counters.
+
+## 12. Live data capability test (Task 002, manual)
+
+Prerequisite: build (§2) and confirm the new DLL is in the indicator folder. Restart Quantower so it loads the new version.
+
+1. Open ES front-month, 1-minute, add the indicator (or re-add it). The Task 001 status lines must look as before. The new lines start with `Live trades:`.
+2. **Market closed or connection off:**
+   - The line reads `Live trades: DISCONNECTED (connection …)`, or `SUBSCRIBED, waiting for first trade`.
+   - It must **not** show AVAILABLE.
+3. **Market open:** within seconds the line changes to `RECEIVING`. The received and processed counts grow, and the queue stays near 0 with lag in single-digit milliseconds.
+4. After 20 or more trades, read the line `Live bid/ask (aggressor): …`. **Record AVAILABLE, PARTIAL or UNAVAILABLE**, and the coverage %, for your connection. Task 003 depends on this.
+5. Cross-check the classification against Quantower's Time & Sales for a few prints. Buy prints should be at the ask and sell prints at the bid. Prints without a side must appear as *unknown*, never as buy or sell.
+6. Watch the `Live flow 5s` / `60s` volumes: they rise during activity and fall back within 5 s / 60 s after it stops.
+7. Check the Event log for one `[HVN Absorption Detector] … Live bid/ask` summary and the trade counters. Note any `WARNING` lines: duplicates, out-of-order trades, overflow.
+8. **Unsubscribe checks:**
+   - Change any setting. The indicator re-initializes, and the counts restart from 0, not doubled. Doubled counts would mean a duplicate subscription.
+   - Remove the indicator from the chart. No further `[HVN Absorption Detector]` live log lines should appear, and CPU should return to idle.
+9. Turn *Live trades: enabled* off. The status shows `Live trades: OFF` and the zones are unchanged.
+10. Leave it running for 10+ minutes during active trading:
+    - `ovf` / overflow warnings must stay absent.
+    - Zones still change only on new bars, never on trades.
+
+## 13. API compatibility notes (Quantower v1.147.14, verified by reflection and an offline probe)
+
+| Member | Verified signature or behaviour |
+|---|---|
+| `Symbol.NewLast` | `event LastHandler NewLast`; `delegate void LastHandler(Symbol symbol, Last last)` |
+| `Last` | `Price` (double, get), `Size` (double), `AggressorFlag`, `TradeId` (string, default **null**), `TickDirection`, `Buyer`/`Seller`; `Time` (DateTime) and `SymbolId` inherited from `MessageQuote` |
+| `AggressorFlag` | `None = 0, Buy = 1, Sell = 2, NotSet = 3` (int). A new `Last` defaults to `NotSet` |
+| `Last.Time` | Stored as given; `HistoryItemLast(Last)` reads its ticks as UTC regardless of `Kind` |
+| `Indicator.OnClear()` | `protected virtual`, the official examples' unsubscribe hook |
+| `ExecutionEntity.Dispose()` | `virtual` |
+| `Symbol.Connection.State` | `ConnectionState { Connected, Connecting, Disconnected, Disconnecting, ConnectionLost, Fail }` |
+| `Symbol.GetTickHistory` | `HistoricalData GetTickHistory(HistoryType historyType, DateTime fromTime, DateTime toTime)` |
+| `HistoryItemLast` | `Price`, `Volume`, `AggressorFlag`, `TickDirection`, `Buyer`, `Seller`, `TimeLeft`; **no TradeId** |
+| `Symbol.Id` | `string` (used as `TradePrint.SymbolId`) |
+
+The official examples repository uses the same pattern for strategies and indicators: subscribe `NewLast` with `+=` and remove it with `-=` in `OnClear`/stop.
+
+## 14. Performance and data-quality report (Task 002)
+
+**Unit tests** (`dotnet test`, or here via an xUnit-compatible shim because no SDK is installed): **126 passed, 0 failed**.
+
+| File | Coverage |
+|---|---|
+| `TradePrintTests.cs` (16) | Buy, sell and unknown classification; unrecognised and undefined flags; verified enum values; tick normalization; off-grid prices; timestamp preservation; invalid price, quantity and timestamp; ingestor counters |
+| `TradeEventQueueTests.cs` (9) | FIFO with sequence numbers, drain batches, wrap-around, capacity and overflow (reject newest); 8 concurrent producers × 10 000 trades (nothing lost, per-producer order kept); exact overflow counting under concurrency; concurrent producers plus a consumer |
+| `TradeDeduplicationTests.cs` (10) | Repeated, unique and missing ids; ordinal comparison; bounded FIFO history; identical time, price and size with different ids or no id are all aggregated; duplicates never change volume |
+| `TradeStreamProcessorTests.cs` (25) | Totals, delta, coverage and zero volume; unknown volume never directional; per-price and range queries (both code paths); the Task 003 query interface; expiry of each of the 1/5/15/30/60 s windows; exclusive boundaries; out-of-order and too-late trades; determinism; a **brute-force cross-check on a 5 000-trade random stream**; ring growth; bounded memory with counted evictions |
+| `LiveDataQualityTests` (14, in the same file) | AVAILABLE, PARTIAL, UNAVAILABLE and UNKNOWN statuses; unknown volume; invalid trades; queue overflow; duplicates (including the non-unique-id warning); out-of-order trades; feed state (disconnected vs waiting); historical and live separation; configurable thresholds; settings normalization |
+
+**Mutation check.** Each of these deliberately introduced bugs made tests fail:
+- An inclusive window boundary: 10+ tests failed.
+- Deduplication disabled: 2 failed.
+- Unknown trades counted as buys: 12+ failed.
+
+**Throughput** (optimized build, one core, ingest + queue + drain + process, random ES-like stream over 64 price levels):
+
+| Simulated rate | End-to-end | Per trade | Steady-state allocation | Gen0 GCs |
+|---|---|---|---|---|
+| 1 000 trades/s | ~2.0 M trades/s | ~490 ns | **0 B/trade** | 0 |
+| 20 000 trades/s | ~2.2 M trades/s | ~450 ns | 31 B/trade (one-time ring growth to the 1 048 576-entry cap) | 0 |
+
+ES typically prints well under 1 000 trades/s, with bursts of a few thousand. That leaves a margin of about 1 000× over the processing cost.
+
+**Memory bounds:**
+
+| Component | Bound |
+|---|---|
+| Queue | 65 536 × ~80 B ≈ 5 MB, allocated once |
+| Duplicate history | 50 000 ids |
+| Window ring | ≤ 1 048 576 entries × 32 B ≈ 32 MB worst case. At 1 000 trades/s it holds about 60 000 entries |
+| Per-price tables | Bounded by the traded price range |
+
+**Data-quality safeguards:** everything that can make live aggregates incomplete or suspicious is counted, shown on the chart and written to the log. Nothing is silently dropped or reclassified.
