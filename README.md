@@ -114,7 +114,7 @@ The indicator measures what the provider actually delivers. It reports the resul
 
 ## 7. Known limitations
 
-- **Not yet visually verified in a running Quantower.** The project compiles against the installed API with no errors or warnings. A smoke test also ran the built DLL against real Quantower types: Quantower generated all 22 settings, and real `VolumeAnalysisData` converted correctly. Rendering and live updating still need the manual test in §8.
+- **Verification status.** The project compiles against the installed API with no errors or warnings, and the unit tests pass. A smoke test ran the built DLL against real Quantower types. The full manual ES procedure in §8 was completed and verified in a running Quantower on 2026-12-11.
 - Historical buy/sell classification depends on the connection's tick history. Some feeds infer it or do not supply it.
 - The session schedule is a daily time window. Exchange holidays and early closes are not modelled: those sessions simply contain fewer bars. Weekend gaps are handled naturally.
 - The last completed bar of a closed market is only included once the next bar exists, because offset 0 is always treated as developing.
