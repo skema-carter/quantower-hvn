@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
+using HVNAbsorptionDetector.Absorption;
 using HVNAbsorptionDetector.Configuration;
 using HVNAbsorptionDetector.Data;
 using HVNAbsorptionDetector.Detection;
@@ -21,6 +22,9 @@ namespace HVNAbsorptionDetector.Indicators
     /// <para>Task 002: live trade ingestion. Symbol.NewLast trades are validated and queued on the market-data
     /// thread (<see cref="TradeIngestor"/>), then drained into a <see cref="TradeStreamProcessor"/> on the
     /// indicator update thread, on every update including NewTick. Trade data never modifies HVN zones.</para>
+    /// <para>Task 003: <see cref="AbsorptionEngine"/> receives every trade the processor accepted, under the same lock,
+    /// and detects inferred absorption on revisits of established HVN zones. No markers, alerts or orders: the
+    /// results are shown in one status line only.</para>
     /// </summary>
     public sealed class HVNAbsorptionIndicator : Indicator, IVolumeAnalysisIndicator
     {
@@ -130,6 +134,22 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Aggressor UNAVAILABLE threshold (%)", 64, 0.0, 50.0, 0.5, 1)]
         public double UnavailableCoveragePercent { get; set; } = 1.0;
 
+        // ------------------------------------------------------------------ Absorption engine (Task 003)
+        [InputParameter("Absorption engine: enabled (needs live trades)", 70)]
+        public bool AbsorptionEnabled { get; set; } = true;
+
+        [InputParameter("Absorption preset", 71, variants: new object[]
+        {
+            "Auto (from symbol root)", "AUTO",
+            "ES / MES", "ES",
+            "NQ / MNQ", "NQ",
+            "GC / MGC", "GC",
+        })]
+        public string AbsorptionPreset { get; set; } = "AUTO";
+
+        [InputParameter("Absorption: confirm on completed-bar close", 72)]
+        public bool AbsorptionBarConfirmation { get; set; }
+
         // ------------------------------------------------------------------ State
         private const int DrainBatchSize = 4096;
 
@@ -150,6 +170,13 @@ namespace HVNAbsorptionDetector.Indicators
         private int callbackErrorLogged;
         private volatile LiveTradeStatistics liveStats = LiveTradeStatistics.Empty;
         private volatile CapabilityThresholds thresholds = CapabilityThresholds.Default;
+
+        // Absorption engine (Task 003), guarded by sync.
+        private AbsorptionEngine? absorption;
+        private long absorptionLossMark;
+        private long absorptionBullConfirmed, absorptionBearConfirmed;
+        private string? absorptionLastSignal;
+        private volatile string? absorptionStatus;
 
         private HVNPipeline? pipeline;
         private TickNormalizer? normalizer;
@@ -180,7 +207,7 @@ namespace HVNAbsorptionDetector.Indicators
             : base()
         {
             Name = "HVN Absorption Detector";
-            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001), with live bid/ask trade ingestion and order-flow aggregation (Task 002).";
+            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001), with live bid/ask trade ingestion and order-flow aggregation (Task 002), and an inferred-absorption detection engine on HVN revisits (Task 003).";
             SeparateWindow = false;
             OnBackGround = true;
         }
@@ -218,6 +245,12 @@ namespace HVNAbsorptionDetector.Indicators
                 liveCapabilityLogged = false;
                 Interlocked.Exchange(ref callbackErrorLogged, 0);
 
+                absorption = null;
+                absorptionLossMark = 0;
+                absorptionBullConfirmed = absorptionBearConfirmed = 0;
+                absorptionLastSignal = null;
+                absorptionStatus = null;
+
                 try
                 {
                     var symbol = Symbol;
@@ -244,6 +277,14 @@ namespace HVNAbsorptionDetector.Indicators
                         var factory = new TradePrintFactory(normalizer, symbol.Id ?? symbol.Name ?? string.Empty, flow.AllowNonPositivePrices);
                         ingestor = new TradeIngestor(factory, new TradeEventQueue(flow.QueueCapacity));
                         subscribeTo = symbol;
+
+                        if (AbsorptionEnabled)
+                        {
+                            var root = AbsorptionPreset == "AUTO" ? symbol.Root : AbsorptionPreset;
+                            var absorptionSettings = AbsorptionDetectorSettings.ForInstrument(root) with { CompletedBarConfirmation = AbsorptionBarConfirmation };
+                            absorption = new AbsorptionEngine(absorptionSettings, pipeline.Tracker, tradeProcessor, normalizer, symbol.Name ?? symbol.Id ?? string.Empty);
+                            absorptionStatus = string.Format(CultureInfo.InvariantCulture, "Absorption ({0}): waiting for live trades", absorption.Settings.Instrument);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -403,12 +444,16 @@ namespace HVNAbsorptionDetector.Indicators
                     int processed = 0;
                     TimeSpan lag = TimeSpan.Zero;
                     DateTime now = DateTime.UtcNow;
+                    var engine = absorption;
 
                     while (processed < budget)
                     {
                         int n = queue.Drain(drainBuffer);
                         if (n == 0)
                             break;
+
+                        if (engine != null)
+                            ReportAbsorptionDataLoss(engine, ing);
 
                         if (processed == 0 && drainBuffer[0].ReceivedAtUtc != default)
                         {
@@ -418,7 +463,11 @@ namespace HVNAbsorptionDetector.Indicators
                         }
 
                         for (int i = 0; i < n; i++)
-                            proc.Process(in drainBuffer[i]);
+                        {
+                            // Only accepted trades reach the absorption engine: duplicates and invalid trades are never counted twice.
+                            if (proc.Process(in drainBuffer[i]) == TradeProcessOutcome.Accepted)
+                                engine?.OnTrade(in drainBuffer[i]);
+                        }
 
                         Array.Clear(drainBuffer, 0, n);
                         processed += n;
@@ -426,6 +475,9 @@ namespace HVNAbsorptionDetector.Indicators
 
                     if (processed == 0)
                         return;
+
+                    if (engine != null)
+                        CollectAbsorptionEvents(engine);
 
                     if (lag > maxProcessingLag)
                         maxProcessingLag = lag;
@@ -459,6 +511,52 @@ namespace HVNAbsorptionDetector.Indicators
                 s.TradesWithoutId, s.DuplicateTrades, s.OutOfOrderTrades, s.InvalidTrades, s.QueueOverflows));
             foreach (var w in capability.GetLiveWarnings())
                 Log($"[{Name}] {symbolName}: WARNING {w}");
+        }
+
+        // ------------------------------------------------------------------ Absorption engine (Task 003)
+        /// <summary>
+        /// Trades lost before reaching the processor (queue overflow, callback errors) make every open absorption
+        /// interaction unreliable: the engine closes them without a signal. Invalid trades are rejected by validation
+        /// and are not treated as lost market data.
+        /// </summary>
+        private void ReportAbsorptionDataLoss(AbsorptionEngine engine, TradeIngestor ing)
+        {
+            var counters = ing.ReadCounters();
+            long lost = counters.QueueOverflows + counters.CallbackErrors;
+            if (lost <= absorptionLossMark)
+                return;
+
+            engine.ReportDataLoss(string.Format(CultureInfo.InvariantCulture, "{0} live trade(s) lost (queue overflows {1}, callback errors {2})",
+                lost - absorptionLossMark, counters.QueueOverflows, counters.CallbackErrors));
+            absorptionLossMark = lost;
+        }
+
+        /// <summary>Drains the engine's events into the status line. Called under <c>sync</c>.</summary>
+        private void CollectAbsorptionEvents(AbsorptionEngine engine)
+        {
+            var c = CultureInfo.InvariantCulture;
+            foreach (var e in engine.DrainEvents())
+            {
+                switch (e)
+                {
+                    case AbsorptionCandidate cand:
+                        absorptionLastSignal = string.Format(c, "{0} candidate {1} @ {2:HH:mm:ss} UTC",
+                            cand.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(cand.ReferencePrice), cand.TimestampUtc);
+                        break;
+                    case ConfirmedAbsorptionSignal conf:
+                        if (conf.Direction == AbsorptionSignalDirection.Bullish) absorptionBullConfirmed++; else absorptionBearConfirmed++;
+                        absorptionLastSignal = string.Format(c, "{0} confirmed {1} @ {2:HH:mm:ss} UTC",
+                            conf.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(conf.ConfirmationPrice), conf.TimestampUtc);
+                        break;
+                }
+            }
+
+            var s = engine.Statistics;
+            absorptionStatus = string.Format(c,
+                "Absorption ({0}): {1} open | candidates {2} bull / {3} bear | confirmed {4} / {5} | expired {6}, invalidated {7}{8}",
+                engine.Settings.Instrument, s.OpenInteractions, s.BullishCandidates, s.BearishCandidates,
+                absorptionBullConfirmed, absorptionBearConfirmed, s.Expirations, s.Invalidations,
+                absorptionLastSignal != null ? " | last: " + absorptionLastSignal : string.Empty);
         }
 
         // ------------------------------------------------------------------ Engine feed
@@ -514,8 +612,12 @@ namespace HVNAbsorptionDetector.Indicators
 
                         capability.RecordBar(data);
                         p.ProcessCompletedBar(data);
+                        absorption?.OnCompletedBar(data.CloseTimeUtc, bar.Close); // completed-bar confirmation only (no-op otherwise)
                         lastProcessedOpenUtc = bar.TimeLeft;
                     }
+
+                    if (absorption != null)
+                        CollectAbsorptionEvents(absorption);
 
                     zonesSnapshot = p.Tracker.Snapshot();
                     status = BuildStatus(p);
@@ -750,7 +852,12 @@ namespace HVNAbsorptionDetector.Indicators
                     var liveLines = new List<string>();
                     var liveWarnings = new List<string>();
                     if (ShowLiveStatus)
+                    {
                         BuildLiveStatusLines(liveLines, liveWarnings);
+                        var absorptionLine = absorptionStatus;
+                        if (absorptionLine != null)
+                            liveLines.Add(absorptionLine);
+                    }
 
                     int warningsFrom;
                     if (!volumeAnalysisLoaded)

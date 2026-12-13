@@ -6,9 +6,11 @@ A Quantower indicator for CME futures (ES first). It is built in milestones:
 |---|---|---|
 | **001 — HVN profile engine** | Builds **session** and **rolling** volume profiles from completed 1-minute bars, detects **High Volume Nodes (HVNs)**, merges them into zones and draws them. Session zones are blue, rolling zones purple. | Done; visually verified 2026-12-11 |
 | **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Done; live-tested on ES 2026-12-12 (live bid/ask AVAILABLE) |
-| 003 — Absorption at established HVNs | Will use the Task 002 query interface and the Task 001 `ZoneInteraction` snapshots. | Not started |
+| **003 — HVN absorption detection engine** | Detects **inferred absorption** when price revisits an established HVN zone. It raises early **absorption candidates** (bullish or bearish) and then **confirmed rejections** in a separate confirmation stage, under a deterministic per-interaction state machine (§15). | Implemented and unit-tested; live test pending |
 
-Out of scope everywhere so far: reversal signals, ML, order execution. Level 2 (market depth) comes in a later milestone.
+Out of scope everywhere so far: chart markers and alerts for signals, ML, order execution, position sizing. Level 2 (market depth) comes in a later milestone.
+
+> **Inferred, not observed.** The Task 003 engine sees executed trades only, through the Task 002 pipeline. It infers that resting liquidity *absorbed* aggressive orders when heavy one-sided aggression makes little price progress. It does **not** observe passive orders, the order book, icebergs or liquidity replenishment.
 
 ---
 
@@ -71,6 +73,9 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Trade ID duplicate history | 50 000 | Number of recent distinct trade ids remembered for duplicate detection. |
 | Aggressor AVAILABLE threshold (%) | 95 | Classified share of volume at or above which bid/ask data counts as AVAILABLE. Applies to both the historical and the live status. |
 | Aggressor UNAVAILABLE threshold (%) | 1 | Classified share of volume below which bid/ask data counts as UNAVAILABLE. |
+| Absorption engine: enabled | on | Run the Task 003 engine on live trades. It needs *Live trades: enabled*. Results appear in one status line (§15.9). |
+| Absorption preset | Auto | Thresholds per instrument (§15.6). Auto picks by symbol root: ES/MES, NQ/MNQ, GC/MGC; anything else gets the ES values. |
+| Absorption: confirm on completed-bar close | off | Off: a candidate is confirmed by a **trade** at the confirmation distance. On: it is confirmed only by a **completed bar closing** at that distance (§15.5). |
 
 Hard-coded, documented defaults that are not exposed in the UI:
 - Volume epsilon ε = 1 contract, and 500 retired zones kept per source.
@@ -147,6 +152,11 @@ The indicator measures what the provider actually delivers. It reports the resul
     - The indicator received live trades, and the live bid/ask (aggressor) status was **AVAILABLE**: at least 95 % of live volume was classified.
     - After a settings change the live counts restarted from 0 rather than doubling, so there is no duplicate subscription.
     - After the indicator was removed from the chart, the live log lines stopped, so it unsubscribed cleanly.
+- **Verification status, Task 003.**
+  - Compiles against Quantower v1.147.14 with 0 errors and 0 warnings.
+  - All 197 unit tests pass (126 from Tasks 001–002, 71 new).
+  - The smoke test ran real Quantower `Last` objects through the indicator's drain path into the absorption engine. The engine received exactly the 4 trades the processor accepted; the duplicate and the invalid trade were excluded.
+  - **Not yet tested live** in a running Quantower. The thresholds are uncalibrated starting points (§15.6).
 - Live order flow starts when the indicator subscribes. Trades from before the subscription are not in the live aggregates, and historical trade replay is not implemented (§11).
 - Live per-price totals are cumulative from subscription (or re-initialization) and are not reset at session boundaries. `TradeStreamProcessor.Reset()` exists for when that is needed.
 - Rolling windows follow the **trade clock**: the latest trade timestamp. In a quiet market the windows keep their last state until the next trade or an `AdvanceTime` call. The indicator does not advance the clock from the local PC clock, because the PC clock can drift relative to exchange time.
@@ -194,7 +204,11 @@ HVNAbsorptionDetector/
   Models/          HVNZone, VolumeProfile, VolumeDistribution, ProfileType, DataCapabilityReport,
                    LiveTradeStatistics (+ CapabilityThresholds, LiveFeedState)
   Detection/       HVNDetector, HVNZoneMerger, HVNZoneTracker, HVNPipeline, DetectionTypes
-  Configuration/   HVNSettings, SessionDefinition (schedule + ES/NQ/GC templates), TradeFlowSettings
+  Absorption/      Task 003: AbsorptionEngine (revisits, state machine, data quality), AbsorptionDetector
+                   (rules), AbsorptionObservation (bounded per-interaction window), AbsorptionConfirmationEngine,
+                   AbsorptionTypes (events, enums)
+  Configuration/   HVNSettings, SessionDefinition (schedule + ES/NQ/GC templates), TradeFlowSettings,
+                   AbsorptionDetectorSettings (ES/NQ/GC presets)
   Visualization/   HVNZoneRenderer (GDI+/Quantower), ZoneDisplaySelector (pure)
   Tests/           xUnit tests (pure code only; no Quantower needed)
 ```
@@ -429,3 +443,235 @@ ES typically prints well under 1 000 trades/s, with bursts of a few thousand. Th
 | Per-price tables | Bounded by the traded price range |
 
 **Data-quality safeguards:** everything that can make live aggregates incomplete or suspicious is counted, shown on the chart and written to the log. Nothing is silently dropped or reclassified.
+
+---
+
+## 15. HVN absorption detection engine (Task 003)
+
+> **This is an inferred absorption detector.** It sees executed trades only (Task 002) and *infers* that resting liquidity absorbed aggressive orders. It does not observe passive orders, the order book, icebergs or replenishment. A candidate means "heavy one-sided aggression made little progress at an established HVN". It does not prove that a passive participant was there.
+
+### 15.1 What it uses from Tasks 001 and 002
+
+The Task 002 implementation was inspected before Task 003 was built on it, and is used as it actually exists:
+
+| Needed | Used (actual repository types) |
+|---|---|
+| Trades with side | `TradePrint` (`AggressorSide` Buy / Sell / Unknown), only trades that `TradeStreamProcessor.Process` returned as `Accepted` |
+| Buy / sell / unknown / total / delta / coverage | `OrderFlowTotals`, built by the Task 002 `FlowAccumulator`. The same code as Task 002, so **unknown volume is never directional** |
+| Baseline activity | `IOrderFlowQuery.GetWindowStats(BaselineWindow)` from the Task 002 processor |
+| Zones | `HVNZoneTracker` (Task 001): active, **established** zones with stable ids |
+| Zone lifecycle during a revisit | `HVNZoneTracker.BeginInteraction` / `EndInteraction` (Task 001). These freeze the zone while it is being tested |
+
+- The task description names a `TradeDataSnapshot` type. **It does not exist in this repository.** The equivalent Task 002 types above are used instead, and no parallel aggregation system was created.
+- Two small additions were made to `HVNZoneTracker`:
+  - `Revision`, a change counter, so the engine re-reads zones only when they change.
+  - `IsRetirementPending(id)`, so a locked zone that is due to retire is treated as retired.
+
+```
+Live trade ─► TradeStreamProcessor.Process ─► Accepted? ─► AbsorptionEngine.OnTrade
+                                                              │ 1 data-quality checks (stale, gap)
+                                                              │ 2 clock: expire candidates, time out interactions
+                                                              │ 3 AbsorptionConfirmationEngine.OnPrice  (existing candidates only)
+                                                              │ 4 zone refresh (HVNZoneTracker.Revision)
+                                                              │ 5 per established zone: revisit detection / observation
+                                                              ▼
+                                   AbsorptionDetector (rules) ─► AbsorptionCandidate ─► AbsorptionConfirmationEngine
+                                                                                         ─► ConfirmedAbsorptionSignal
+Completed bar ─► AbsorptionEngine.OnCompletedBar (bar-close confirmation only)
+```
+
+The engine is independent of rendering. Its events are immutable records, drained with `DrainEvents()`. It runs under the indicator's existing lock, from the trade drain, and never inside a market-data or paint callback.
+
+### 15.2 Revisit qualification
+
+A zone is watched only while it is **active and established**. A zone whose retirement is pending is not watched. For each watched zone the engine tracks which side of the zone the last trade was on.
+
+1. **Approach.** A trade at least `MinApproachDistanceTicks` outside the zone *arms* the zone, recording *from below* or *from above*. A trade closer than that does not arm it, so boundary flicker is not an approach. Crossing to the other side without a proper approach disarms it.
+2. **Entry.** The first trade **inside** `[LowerTick, UpperTick]` while the zone is armed starts an **interaction**, but only if the zone is established as of that trade's time. The engine then calls `HVNZoneTracker.BeginInteraction`, which freezes the zone snapshot.
+3. **Inside without an approach** is continued trading, not a revisit. This includes price that was already inside when the zone was established, and the first trade after a data failure. It never starts an interaction.
+4. **Exit.** While monitoring, a trade more than `ExitDistanceTicks` outside the zone ends the interaction. The zone re-arms only from a proper approach, and a new interaction may then start.
+
+Each interaction has its own observation, which starts empty. Nothing from before the revisit, or from an earlier interaction, can contaminate it. Unconfirmed, retired and retiring zones are never used.
+
+### 15.3 Absorption inference
+
+The observation holds the interaction's trades inside `[Lower − Exit, Upper + Exit]` over a rolling `ObservationWindow`. It is bounded by `MaxObservationTrades`. On every trade the detector computes:
+
+| Quantity | Formula |
+|---|---|
+| Buy / Sell / Unknown / Total, Delta, Coverage | Task 002 `OrderFlowTotals`: `Delta = Buy − Sell`, `Coverage = (Buy + Sell) / Total`. Unknown counts in Total only |
+| Time at zone | `now − interaction start` |
+| Observation duration *D* | `min(time at zone, ObservationWindow)` |
+| Baseline *B* (volume / s) | `GetWindowStats(BaselineWindow).TotalVolume / BaselineWindow`, taken once when the interaction starts, then `max(B, MinBaselineVolumePerSecond)`. Unavailable (no signal) until `BaselineWindow` of trade history exists |
+| Relative volume | `RV = Total / max(D, MinObservationDuration) / B` |
+| Delta imbalance | `Delta / (Buy + Sell)`, in [−1, 1] |
+| Upward / downward progress (ticks) | `High − Open` and `Open − Low` of the window, where Open is the window's oldest trade |
+
+The rules are checked in this order. The first one that fails is recorded as the interaction's `LastCheck`:
+
+1. at least one trade
+2. time at zone ≥ `MinObservationDuration`
+3. Total ≥ `MinObservationVolume`
+4. the baseline is available
+5. Coverage ≥ `MinAggressorCoverage`
+6. RV ≥ `MinRelativeVolume`
+7. |imbalance| ≥ `MinDeltaImbalance`, with delta ≠ 0. **Delta > 0 → bearish, delta < 0 → bullish**
+8. the aggressive side's volume ≥ `MinAggressiveVolume` (Buy for bearish, Sell for bullish)
+9. progress **in the aggressive direction** ≤ `MaxPriceProgressTicks` (upward for bearish, downward for bullish)
+
+- **Bearish absorption:** aggressive **buying** was heavy, but price did not move up. Sellers are inferred to be absorbing it.
+- **Bullish absorption:** aggressive **selling** was heavy, but price did not move down.
+
+The approach direction is recorded in the candidate but is not a filter.
+
+### 15.4 Early candidate vs confirmed rejection
+
+| Stage | Event | When |
+|---|---|---|
+| Early | `AbsorptionCandidate` (`BullishAbsorptionCandidate` / `BearishAbsorptionCandidate`) | On the first trade at which all the rules pass. **At most one per interaction.** The metrics are frozen in the candidate, and the observation is released |
+| Confirmed | `ConfirmedAbsorptionSignal` (`BullishRejectionConfirmed` / `BearishRejectionConfirmed`) | Later, when price moves away from the zone in the signal's direction (§15.5) |
+| Closed without confirmation | `AbsorptionCandidateClosed` (Expired / Invalidated) | Lifetime elapsed, opposite break, zone retired, data quality |
+
+**Candidate fields:**
+- signal id (`ABS-C-000001`…), interaction id, zone id, instrument
+- type, direction, timestamp (the trade that completed the evidence)
+- reference price and tick
+- zone bounds (prices and ticks)
+- approach direction
+- buy / sell / unknown / total volume, delta, coverage, imbalance
+- relative volume and baseline
+- progress in ticks, observation trade count, interaction start, observation start and duration
+- a human-readable reason
+- the **settings used**, as the immutable settings record
+
+**Confirmation fields:**
+- confirmation id (`ABS-X-000001`…), original candidate id, interaction id, zone id
+- type, direction, timestamp, confirmation price and tick
+- distance from the zone in ticks
+- candidate timestamp, time elapsed since the candidate
+- whether it was confirmed by a completed bar
+
+A confirmation is a new event; the candidate is never modified.
+
+### 15.5 Confirmation rules (`AbsorptionConfirmationEngine`)
+
+- **Only after the candidate.** Each trade first goes through confirmation and only then through detection, so the trade that creates a candidate can never confirm it. Prices stamped before the candidate are ignored. Completed bars must close strictly after the candidate and before its deadline.
+- **Bullish:** confirmed when price is ≥ `ConfirmationDistanceTicks` **above the upper** boundary. **Bearish:** confirmed when price is ≥ that many ticks **below the lower** boundary.
+- **Trade mode** (default): the confirming trade's price is used. **Completed-bar mode:** only a completed bar's **close** can confirm. Invalidation still uses trades.
+- **Invalidated (opposite break):** price trades ≥ `MaxOppositeMoveTicks` beyond the **opposite** boundary.
+- **Expired:** no confirmation within `MaxCandidateLifetime`. The event is stamped at the deadline.
+- Each candidate is resolved **exactly once**: tracking it a second time throws, and it is removed once resolved. A confirmation without a candidate is impossible.
+
+### 15.6 Parameters (`Configuration/AbsorptionDetectorSettings.cs`)
+
+These are uncalibrated starting points: ES defaults, with presets for NQ and GC. Every value is clamped by `Normalized()`.
+
+| Parameter | ES | NQ | GC | Meaning |
+|---|---|---|---|---|
+| `MinApproachDistanceTicks` | 2 | 3 | 2 | Ticks outside the zone that count as an approach |
+| `ExitDistanceTicks` | 2 | 4 | 3 | Ticks outside the zone that end a monitoring interaction |
+| `MaxInteractionDuration` | 10 min | 10 min | 10 min | A monitoring interaction with no candidate ends after this |
+| `MaxConcurrentInteractions` | 16 | 16 | 16 | Bound on open interactions |
+| `ObservationWindow` | 30 s | 30 s | 30 s | Rolling window of evidence |
+| `MinObservationDuration` | 5 s | 5 s | 5 s | Minimum time at the zone, and the floor of the RV denominator |
+| `MaxObservationTrades` | 200 000 | 200 000 | 200 000 | Memory bound of one observation |
+| `MinObservationVolume` | 200 | 80 | 50 | Total contracts in the window |
+| `MinAggressiveVolume` | 120 | 50 | 30 | Contracts on the aggressive side |
+| `MinDeltaImbalance` | 0.30 | 0.30 | 0.30 | \|Delta\| / classified volume |
+| `MinRelativeVolume` | 2.0 | 2.0 | 2.0 | Window rate / baseline rate |
+| `BaselineWindow` | 60 s | 60 s | 60 s | Must be one of the processor's windows (1/5/15/30/60 s) |
+| `MinBaselineVolumePerSecond` | 5 | 2 | 1 | Baseline floor, so a dead market does not inflate RV |
+| `MaxPriceProgressTicks` | 2 | 4 | 3 | Allowed progress in the aggressive direction |
+| `MinAggressorCoverage` | 0.90 | 0.90 | 0.90 | Classified share of the window's volume |
+| `MaxTradeLateness` | 1 s | 1 s | 1 s | A trade this far behind the engine clock is accepted at the clock time. Beyond it, the trade is stale |
+| `MaxTradeGap` | 120 s | 120 s | 120 s | A longer silence between trades is a data gap |
+| `ConfirmationDistanceTicks` | 4 | 8 | 6 | Distance beyond the zone needed for confirmation |
+| `CompletedBarConfirmation` | off | off | off | Confirm on completed-bar closes instead of trades |
+| `MaxCandidateLifetime` | 120 s | 120 s | 120 s | Candidates expire after this |
+| `MaxOppositeMoveTicks` | 4 | 8 | 6 | Ticks beyond the opposite boundary that invalidate a candidate |
+| `MaxPendingEvents` | 10 000 | 10 000 | 10 000 | Undrained event bound; the oldest are dropped and counted |
+
+### 15.7 State machine (one per interaction)
+
+| From | Trigger | To | Event(s) |
+|---|---|---|---|
+| (no interaction) | Armed zone, established, entered from outside | **Monitoring** | `InteractionStartedEvent` |
+| Monitoring | All rules pass, net selling | **BullishCandidate** | `AbsorptionCandidate` |
+| Monitoring | All rules pass, net buying | **BearishCandidate** | `AbsorptionCandidate` |
+| Monitoring | Exit beyond the exit distance / `MaxInteractionDuration` / zone retired / data quality | **Ended** | `InteractionEndedEvent` |
+| Bullish/BearishCandidate | Confirmation distance reached (trade, or a bar close in bar mode) | **BullishConfirmed / BearishConfirmed** | `ConfirmedAbsorptionSignal`, `InteractionEndedEvent` |
+| Bullish/BearishCandidate | Opposite break / zone retired / data quality | **Invalidated** | `AbsorptionCandidateClosed`, `InteractionEndedEvent` |
+| Bullish/BearishCandidate | Lifetime elapsed | **Expired** | `AbsorptionCandidateClosed`, `InteractionEndedEvent` |
+
+Confirmed, Invalidated, Expired and Ended are terminal states. The zone is released (`EndInteraction`) and may be revisited, which starts a **new** interaction after a fresh approach. This rules out:
+- repeated early signals in one interaction
+- more than one confirmation per candidate
+- a confirmation before its candidate
+- signals from unconfirmed, retired or retiring zones
+
+### 15.8 Data quality
+
+| Condition | Effect |
+|---|---|
+| No trades / volume below the minimum | No candidate (`NoTrades` / `InsufficientVolume`) |
+| Coverage below `MinAggressorCoverage` | No candidate (`InsufficientCoverage`). Unknown volume never counts toward delta or direction |
+| Not enough history for the baseline | No candidate (`BaselineUnavailable`) |
+| Stale trade (more than `MaxTradeLateness` behind the clock) | The trade is excluded. **Every open interaction closes without a signal**: monitoring ends, candidates are invalidated with `DataQuality` |
+| Data gap (more than `MaxTradeGap` between trades) | Same as a stale trade. Expiries that fell inside the gap are processed first |
+| Trades lost upstream (queue overflow or callback errors, reported by the indicator via `ReportDataLoss`) | Same as a stale trade |
+| After any data-quality failure | Every zone is **disarmed**. A revisit needs a fresh approach seen in good data |
+| Replayed trade (sequence number ≤ the last one seen) | Ignored and counted. The processor's duplicate check (trade ids) already stops duplicates before the engine; together these mean nothing is double-counted |
+
+`AbsorptionEngine.Statistics` counts all of the above.
+
+### 15.9 Indicator integration
+
+- The engine is created in `OnInit`, on the pipeline's tracker and the live trade processor, when *Absorption engine: enabled* and *Live trades: enabled* are both on.
+- `DrainLiveTrades` passes every **accepted** trade to `OnTrade`. Before each batch, it reports any new queue overflows or callback errors as data loss.
+- `ProcessPendingBars` passes each completed bar to `OnCompletedBar`. This is used only in completed-bar mode.
+- One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | last: …`.
+- **No chart markers, alerts, sounds, log messages per signal, or orders.** Those are out of scope for Task 003.
+
+### 15.10 No look-ahead and determinism
+
+- An event emitted while processing trade *i* depends only on trades 1…*i*. There is no future data, no PC clock and no randomness. The engine clock is the latest trade's timestamp (the trade clock).
+- The tests check this directly:
+  - For **every prefix** of a 174-trade scenario (two interactions, a confirmation and an expiry), the events produced are exactly a prefix of the full run's events, and none is stamped after the last trade fed.
+  - Two identical runs produce identical events.
+  - Replaying all trades through the processor and the engine adds nothing.
+  - Bar-driven zone updates during an interaction never add volume.
+
+### 15.11 Limitations
+
+- **Inferred only** (see the note at the top of this section). Absorption by hidden or iceberg orders and spoofing are indistinguishable from any other cause of little progress on heavy aggression.
+- **Uncalibrated thresholds.** The ES/NQ/GC presets are starting points and must be tuned on recorded data. Relative volume depends on the 60 s baseline, which is taken when the interaction starts and includes the entering trade.
+- **Live trades only.** The engine starts with the live subscription. It needs `BaselineWindow` (60 s) of trades before it can signal. Historical trade replay is not implemented (§11).
+- **Trade clock.** In a quiet market, expiry and timeout happen on the next trade, not on the PC clock. Expiry events are still stamped at their true deadline.
+- **Completed-bar mode ordering.** Bars are processed after the trades drained in the same update. A bar can therefore close after a later trade has already invalidated the candidate; invalidation wins.
+- **Overlapping zones.** A session zone and a rolling zone at the same prices are separate zones. Both can produce interactions and candidates for the same price action.
+- Directional rules do not use the approach direction. For example, a bearish candidate can come from a revisit from above. The direction is recorded in the candidate for later filtering.
+
+### 15.12 Tests (Task 003)
+
+Run them the same way as before: `dotnet test HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj`. The test project links `Absorption\**`. All data is synthetic and deterministic: fixed timestamps, prices and sizes, with no random data.
+
+| File | Coverage |
+|---|---|
+| `AbsorptionDetectorTests.cs` (17) | Bearish and bullish positives; substantial progress (both directions); progress measured only in the aggressive direction; insufficient volume, duration, aggressive volume, imbalance and relative volume; baseline unavailable and floor; low coverage; unknown never in delta; unknown-only flow; empty observation; window expiry of totals and extremes; price range; bounded memory; presets and normalization |
+| `AbsorptionConfirmationTests.cs` (12) | No confirmation without a candidate; bullish and bearish distance; only once; prices before the candidate ignored; opposite-break invalidation; expiry stamped at the deadline; external invalidation once; double tracking throws; completed-bar mode (before, at and after the candidate, at the deadline); bar-mode invalidation by trades; bars ignored in trade mode |
+| `AbsorptionEngineTests.cs` (42) | **Qualification:** established revisit; unconfirmed zone; zone usable only from establishment; retired zone; continued trading inside; zone established while price inside; boundary flicker; exit then a clean re-entry with no contamination; new interaction after a candidate closes. **Signals:** full candidate field check (bearish); bullish; progress and volume negatives in both directions; one early signal per interaction. **Data quality:** unknown not directional; low coverage; no trades; no baseline; stale trade; tolerated small lateness; data gap; approach before a gap or data loss does not qualify; data loss invalidates a candidate. **Confirmation:** bearish (all fields) and bullish; none before a candidate; the creating trade cannot confirm; once only; expiry; opposite break; zone retired while monitoring or as a candidate; completed-bar mode. **Look-ahead/determinism:** lifecycle; every prefix; identical replay; replayed trades not double-counted; zone updates add no volume. **Bounds:** pending events; baseline window validation |
+
+**Mutation check.** Each of these deliberately introduced engine bugs made tests fail:
+- No approach requirement: 5 tests failed.
+- Confirmation step removed: 6 failed.
+- No replay guard: 1 failed.
+- No stale check: 1 failed.
+- No disarm after a data failure: 1 failed. The test for this case was added because the first run did not catch this bug.
+
+### 15.13 Live test procedure (manual, not yet done)
+
+1. Build and deploy (§2) and restart Quantower. Open ES, 1-minute, and add the indicator. The status shows `Absorption (ES): waiting for live trades`, then the counts line once trades flow.
+2. During active trading, watch for `open` to rise when price re-enters a drawn, established (solid) zone from outside. It should fall back to 0 when price leaves.
+3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss UTC` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
+4. Change a setting. All counts restart from 0.
+5. Record the number of candidates per session and how many of them confirmed. Use these numbers to calibrate the presets.

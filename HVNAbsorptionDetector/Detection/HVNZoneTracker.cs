@@ -75,6 +75,12 @@ namespace HVNAbsorptionDetector.Detection
             { ProfileType.Rolling, 0 },
         };
 
+        /// <summary>
+        /// Incremented on every change to any zone (update, retirement, interaction begin/end). Consumers such as the
+        /// absorption engine compare it to a cached value instead of re-reading all zones on every trade.
+        /// </summary>
+        public long Revision { get; private set; }
+
         public HVNZoneTracker(HVNSettings settings, TickNormalizer normalizer)
         {
             if (settings == null) throw new ArgumentNullException(nameof(settings));
@@ -134,6 +140,7 @@ namespace HVNAbsorptionDetector.Detection
 
             states.AddRange(created);
             SweepRetired(source);
+            Revision++;
         }
 
         /// <summary>Retires every zone of a source (e.g. at a session boundary). Locked zones retire when unlocked.</summary>
@@ -154,6 +161,7 @@ namespace HVNAbsorptionDetector.Detection
             }
 
             SweepRetired(source);
+            Revision++;
         }
 
         /// <summary>
@@ -170,6 +178,7 @@ namespace HVNAbsorptionDetector.Detection
                 throw new InvalidOperationException($"Zone '{zoneId}' already has an active interaction.");
 
             st.Zone = st.Zone with { IsLocked = true };
+            Revision++;
             return new ZoneInteraction(st.Zone, interactionStartUtc);
         }
 
@@ -200,7 +209,14 @@ namespace HVNAbsorptionDetector.Detection
             }
 
             SweepRetired(source);
+            Revision++;
         }
+
+        /// <summary>
+        /// True when <paramref name="zoneId"/> is an active zone whose retirement was deferred because it is locked by an
+        /// interaction (e.g. a session reset happened during the interaction). Such a zone is logically retired.
+        /// </summary>
+        public bool IsRetirementPending(string zoneId) => FindActive(zoneId)?.RetirePending ?? false;
 
         public bool TryGetZone(string zoneId, out HVNZone zone)
         {
