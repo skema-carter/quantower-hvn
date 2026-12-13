@@ -8,7 +8,9 @@ A Quantower indicator for CME futures (ES first). It is built in milestones:
 | **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Done; live-tested on ES 2026-12-12 (live bid/ask AVAILABLE) |
 | **003 — HVN absorption detection engine** | Detects **inferred absorption** when price revisits an established HVN zone. It raises early **absorption candidates** (bullish or bearish) and then **confirmed rejections** in a separate confirmation stage, under a deterministic per-interaction state machine (§15). | Implemented and unit-tested; live test pending |
 
-Out of scope everywhere so far: chart markers and alerts for signals, ML, order execution, position sizing. Level 2 (market depth) comes in a later milestone.
+| **Large-trade bubbles + absorption markers** | Draws large aggressive live trades as bubbles at their time and price, and absorption candidates/confirmations as markers (§16). | Implemented and render-tested offline; live test pending |
+
+Out of scope everywhere so far: alerts and notifications, ML, order execution, position sizing. Level 2 (market depth) comes in a later milestone.
 
 > **Inferred, not observed.** The Task 003 engine sees executed trades only, through the Task 002 pipeline. It infers that resting liquidity *absorbed* aggressive orders when heavy one-sided aggression makes little price progress. It does **not** observe passive orders, the order book, icebergs or liquidity replenishment.
 
@@ -76,6 +78,11 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Absorption engine: enabled | on | Run the Task 003 engine on live trades. It needs *Live trades: enabled*. Results appear in one status line (§15.9). |
 | Absorption preset | Auto | Thresholds per instrument (§15.6). Auto picks by symbol root: ES/MES, NQ/MNQ, GC/MGC; anything else gets the ES values. |
 | Absorption: confirm on completed-bar close | off | Off: a candidate is confirmed by a **trade** at the confirmation distance. On: it is confirmed only by a **completed bar closing** at that distance (§15.5). |
+| Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). |
+| Large trades: show bubbles | on | Draw large aggressive live trades as bubbles (§16.1). |
+| Large trade minimum size (contracts) | 25 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
+| Large trade merge window (ms) | 5 | Same-side prints at most this far apart are merged into one trade. 0 merges identical timestamps only. |
+| Large trade bubble scale | 1.0 | Multiplies every bubble's radius. |
 
 Hard-coded, documented defaults that are not exposed in the UI:
 - Volume epsilon ε = 1 contract, and 500 retired zones kept per source.
@@ -630,7 +637,7 @@ Confirmed, Invalidated, Expired and Ended are terminal states. The zone is relea
 - `DrainLiveTrades` passes every **accepted** trade to `OnTrade`. Before each batch, it reports any new queue overflows or callback errors as data loss.
 - `ProcessPendingBars` passes each completed bar to `OnCompletedBar`. This is used only in completed-bar mode.
 - One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | last: …`.
-- **No chart markers, alerts, sounds, log messages per signal, or orders.** Those are out of scope for Task 003.
+- No alerts, sounds, log messages per signal, or orders. Chart markers for candidates and confirmations were added afterwards (§16.2).
 
 ### 15.10 No look-ahead and determinism
 
@@ -675,3 +682,67 @@ Run them the same way as before: `dotnet test HVNAbsorptionDetector\Tests\HVNAbs
 3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss UTC` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
 4. Change a setting. All counts restart from 0.
 5. Record the number of candidates per session and how many of them confirmed. Use these numbers to calibrate the presets.
+
+---
+
+## 16. Large-trade bubbles and absorption markers
+
+Added after Task 003, so that order flow and absorption signals can be read on the chart instead of in the status line. Both are drawn from **live trades only**. Bars from before the indicator was added have no bubbles, because historical trade replay is not implemented (§11).
+
+### 16.1 Large-trade bubbles (`Data/LargeTradeAggregator.cs`, `Visualization/OrderFlowRenderer.cs`)
+
+- **Input:** every live trade the Task 002 processor **accepted**, so duplicates and invalid trades never appear or double a bubble.
+- **Merging.** One aggressive order that fills against several resting orders is usually reported as several prints with (almost) the same timestamp. Consecutive prints are merged into one trade when all of these hold:
+  - they have the same aggressor side;
+  - the time does not go backwards;
+  - each print follows the previous one by at most the *merge window* (5 ms).
+  
+  Prints with no aggressor side are never merged.
+- **Shown** when the merged size is at least the *minimum size* (25). A trade that is still merging is drawn immediately and grows.
+- **Drawing:**
+  - The bubble sits at the trade's time and its volume-weighted average price.
+  - **Green** = aggressive buy (lifted the offer). **Red** = aggressive sell (hit the bid). **Grey** = no side.
+  - The area is proportional to size, so 4× the minimum gives 2× the radius, capped at 40 px × scale.
+  - The size is written inside bubbles of radius 10 px or more.
+  - A **sweep** across several prices also gets a thin vertical line over the swept range.
+- **Hover** a bubble to see the side, size, average price, swept range, number of prints and time (chart time zone, milliseconds).
+- **Bounds:** the newest 5 000 large trades are kept, and at most 1 500 visible bubbles are drawn per frame (the most recent).
+- **What bubbles are not:** they are executed aggressive trades. They do **not** show resting orders or the order book (Level 2 is out of scope). "Hitting the book" here means an aggressor traded against it.
+
+### 16.2 Absorption markers (`Absorption/AbsorptionMarkers.cs`)
+
+Markers are drawn in gold at the candidate's time and reference price:
+
+| Marker | Meaning |
+|---|---|
+| Hollow **▲** below the price | Bullish absorption candidate (aggressive selling absorbed) |
+| Hollow **▼** above the price | Bearish absorption candidate (aggressive buying absorbed) |
+| Filled triangle + dashed line to a dot | Confirmed. The dot is the confirmation time and price |
+| Grey hollow triangle | Expired or invalidated |
+
+- Hover a marker to see the direction, the candidate's price and time, the zone, volume and delta, and the outcome.
+- The newest 500 markers are kept.
+
+### 16.3 Verification
+
+- **Unit tests** (`LargeTradeTests.cs`, 13). They cover:
+  - minimum size;
+  - single prints;
+  - merged sweeps (VWAP, range, prints, times);
+  - the gap limit;
+  - no merging across sides or for unknown prints;
+  - zero merge window;
+  - time going backwards;
+  - a growing trade and version changes;
+  - bounded storage;
+  - bubble radius;
+  - duplicates not doubling a bubble;
+  - the marker lifecycle (confirmed and expired) from a real engine run;
+  - resolved markers never changing, and the marker store bound.
+- **Offline render probe.** The real `OrderFlowRenderer` drew onto a bitmap through proxies of Quantower's `IChartWindow` and its coordinates converter. Pixel checks passed for:
+  - green, red and grey bubbles;
+  - the sweep line;
+  - the filled confirmed marker and its confirmation dot;
+  - the hollow candidate and the grey expired marker;
+  - both tooltips.
+- **Not yet checked live.** `GetChartX` was verified in Task 001 at bar boundaries only. Whether Quantower places a time *inside* a 1-minute bar proportionally or at the bar's start must be confirmed on a live chart. If it uses the bar's start, all of a minute's bubbles stack in one column.

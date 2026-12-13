@@ -23,8 +23,10 @@ namespace HVNAbsorptionDetector.Indicators
     /// thread (<see cref="TradeIngestor"/>), then drained into a <see cref="TradeStreamProcessor"/> on the
     /// indicator update thread, on every update including NewTick. Trade data never modifies HVN zones.</para>
     /// <para>Task 003: <see cref="AbsorptionEngine"/> receives every trade the processor accepted, under the same lock,
-    /// and detects inferred absorption on revisits of established HVN zones. No markers, alerts or orders: the
-    /// results are shown in one status line only.</para>
+    /// and detects inferred absorption on revisits of established HVN zones. Candidates and confirmations are drawn
+    /// as chart markers (<see cref="OrderFlowRenderer"/>) and summarised in one status line. No alerts or orders.</para>
+    /// <para>Large-trade bubbles: accepted live trades go through <see cref="LargeTradeAggregator"/> (same-side prints
+    /// within a few ms are merged), and trades at or above the minimum size are drawn as bubbles at their time and price.</para>
     /// </summary>
     public sealed class HVNAbsorptionIndicator : Indicator, IVolumeAnalysisIndicator
     {
@@ -150,12 +152,29 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Absorption: confirm on completed-bar close", 72)]
         public bool AbsorptionBarConfirmation { get; set; }
 
+        [InputParameter("Absorption: show markers on chart", 73)]
+        public bool ShowAbsorptionMarkers { get; set; } = true;
+
+        // ------------------------------------------------------------------ Large-trade bubbles
+        [InputParameter("Large trades: show bubbles", 80)]
+        public bool ShowLargeTrades { get; set; } = true;
+
+        [InputParameter("Large trade minimum size (contracts)", 81, 1, 100000, 1, 0)]
+        public int LargeTradeMinSize { get; set; } = 25;
+
+        [InputParameter("Large trade merge window (ms)", 82, 0, 1000, 1, 0)]
+        public int LargeTradeMergeMs { get; set; } = 5;
+
+        [InputParameter("Large trade bubble scale", 83, 0.25, 4.0, 0.25, 2)]
+        public double LargeTradeBubbleScale { get; set; } = 1.0;
+
         // ------------------------------------------------------------------ State
         private const int DrainBatchSize = 4096;
 
         private readonly object sync = new object();
         private readonly DataCapabilityReport capability = new DataCapabilityReport();
         private readonly HVNZoneRenderer renderer = new HVNZoneRenderer();
+        private readonly OrderFlowRenderer orderFlowRenderer = new OrderFlowRenderer();
 
         // Live trades. The subscription is guarded by subscriptionSync; the processor and drain buffer by sync.
         private readonly object subscriptionSync = new object();
@@ -177,6 +196,13 @@ namespace HVNAbsorptionDetector.Indicators
         private long absorptionBullConfirmed, absorptionBearConfirmed;
         private string? absorptionLastSignal;
         private volatile string? absorptionStatus;
+        private AbsorptionMarkerStore? absorptionMarkers;
+        private volatile AbsorptionMarker[] absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
+
+        // Large-trade bubbles, guarded by sync; the snapshot is immutable and read by the paint thread.
+        private LargeTradeAggregator? largeTrades;
+        private long largeTradesVersion;
+        private volatile LargeTrade[] largeTradeSnapshot = Array.Empty<LargeTrade>();
 
         private HVNPipeline? pipeline;
         private TickNormalizer? normalizer;
@@ -207,7 +233,7 @@ namespace HVNAbsorptionDetector.Indicators
             : base()
         {
             Name = "HVN Absorption Detector";
-            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001), with live bid/ask trade ingestion and order-flow aggregation (Task 002), and an inferred-absorption detection engine on HVN revisits (Task 003).";
+            Description = "Session and rolling High Volume Node zones built from completed-bar volume analysis (Task 001), with live bid/ask trade ingestion and order-flow aggregation (Task 002), and an inferred-absorption detection engine on HVN revisits (Task 003), with large-trade bubbles and absorption markers on the chart.";
             SeparateWindow = false;
             OnBackGround = true;
         }
@@ -250,6 +276,11 @@ namespace HVNAbsorptionDetector.Indicators
                 absorptionBullConfirmed = absorptionBearConfirmed = 0;
                 absorptionLastSignal = null;
                 absorptionStatus = null;
+                absorptionMarkers = null;
+                absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
+                largeTrades = null;
+                largeTradesVersion = 0;
+                largeTradeSnapshot = Array.Empty<LargeTrade>();
 
                 try
                 {
@@ -277,12 +308,18 @@ namespace HVNAbsorptionDetector.Indicators
                         var factory = new TradePrintFactory(normalizer, symbol.Id ?? symbol.Name ?? string.Empty, flow.AllowNonPositivePrices);
                         ingestor = new TradeIngestor(factory, new TradeEventQueue(flow.QueueCapacity));
                         subscribeTo = symbol;
+                        largeTrades = new LargeTradeAggregator(new LargeTradeSettings
+                        {
+                            MinQuantity = LargeTradeMinSize,
+                            MergeWindow = TimeSpan.FromMilliseconds(LargeTradeMergeMs),
+                        });
 
                         if (AbsorptionEnabled)
                         {
                             var root = AbsorptionPreset == "AUTO" ? symbol.Root : AbsorptionPreset;
                             var absorptionSettings = AbsorptionDetectorSettings.ForInstrument(root) with { CompletedBarConfirmation = AbsorptionBarConfirmation };
                             absorption = new AbsorptionEngine(absorptionSettings, pipeline.Tracker, tradeProcessor, normalizer, symbol.Name ?? symbol.Id ?? string.Empty);
+                            absorptionMarkers = new AbsorptionMarkerStore();
                             absorptionStatus = string.Format(CultureInfo.InvariantCulture, "Absorption ({0}): waiting for live trades", absorption.Settings.Instrument);
                         }
                     }
@@ -342,6 +379,7 @@ namespace HVNAbsorptionDetector.Indicators
             UnsubscribeLiveTrades();
             ingestor = null;
             renderer.Dispose();
+            orderFlowRenderer.Dispose();
             base.Dispose();
         }
 
@@ -466,7 +504,10 @@ namespace HVNAbsorptionDetector.Indicators
                         {
                             // Only accepted trades reach the absorption engine: duplicates and invalid trades are never counted twice.
                             if (proc.Process(in drainBuffer[i]) == TradeProcessOutcome.Accepted)
+                            {
                                 engine?.OnTrade(in drainBuffer[i]);
+                                largeTrades?.Add(in drainBuffer[i]);
+                            }
                         }
 
                         Array.Clear(drainBuffer, 0, n);
@@ -475,6 +516,13 @@ namespace HVNAbsorptionDetector.Indicators
 
                     if (processed == 0)
                         return;
+
+                    var bubbles = largeTrades;
+                    if (bubbles != null && bubbles.Version != largeTradesVersion)
+                    {
+                        largeTradesVersion = bubbles.Version;
+                        largeTradeSnapshot = bubbles.Snapshot();
+                    }
 
                     if (engine != null)
                         CollectAbsorptionEvents(engine);
@@ -535,8 +583,12 @@ namespace HVNAbsorptionDetector.Indicators
         private void CollectAbsorptionEvents(AbsorptionEngine engine)
         {
             var c = CultureInfo.InvariantCulture;
+            bool markersChanged = false;
             foreach (var e in engine.DrainEvents())
             {
+                if (absorptionMarkers != null && absorptionMarkers.Apply(e))
+                    markersChanged = true;
+
                 switch (e)
                 {
                     case AbsorptionCandidate cand:
@@ -550,6 +602,9 @@ namespace HVNAbsorptionDetector.Indicators
                         break;
                 }
             }
+
+            if (markersChanged && absorptionMarkers != null)
+                absorptionMarkerSnapshot = absorptionMarkers.Snapshot();
 
             var s = engine.Statistics;
             absorptionStatus = string.Format(c,
@@ -845,6 +900,11 @@ namespace HVNAbsorptionDetector.Indicators
                 double tickSize = normalizer?.TickSize ?? 0;
                 renderer.RenderZones(graphics, window, visible, tickSize, FormatPrice, FormatTime, args.MousePosition, ShowLabels);
 
+                if (ShowLargeTrades)
+                    orderFlowRenderer.RenderLargeTrades(graphics, window, largeTradeSnapshot, LargeTradeMinSize, LargeTradeBubbleScale, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+                if (ShowAbsorptionMarkers)
+                    orderFlowRenderer.RenderAbsorptionMarkers(graphics, window, absorptionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+
                 if (ShowStatus)
                 {
                     var s = status;
@@ -895,6 +955,17 @@ namespace HVNAbsorptionDetector.Indicators
             {
                 graphics.SetClip(previousClip);
             }
+        }
+
+        private string FormatTimeSeconds(DateTime utc) => ToChartTime(utc).ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+
+        private DateTime ToChartTime(DateTime utc)
+        {
+            var timeUtils = Core.Instance.TimeUtils;
+            var chartZone = CurrentChart?.CurrentTimeZone;
+            return chartZone.HasValue && !chartZone.Value.IsEmpty
+                ? timeUtils.ConvertFromUTCToTimeZone(utc, chartZone.Value)
+                : timeUtils.ConvertFromUTCToSelectedTimeZone(utc);
         }
 
         private string FormatTime(DateTime utc)
