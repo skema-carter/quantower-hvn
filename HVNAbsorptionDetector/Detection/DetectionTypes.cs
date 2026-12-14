@@ -28,6 +28,9 @@ namespace HVNAbsorptionDetector.Detection
     /// <summary>A qualifying HVN zone in tick space, produced by merging one or more peaks.</summary>
     public sealed record DetectedZone
     {
+        /// <summary>Open time of the earliest bar in the source profile that traded inside the zone (set by the pipeline).</summary>
+        public DateTime? VolumeStartUtc { get; init; }
+
         public long LowerTick { get; init; }
         public long UpperTick { get; init; }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using HVNAbsorptionDetector.Configuration;
 using HVNAbsorptionDetector.Data;
 using HVNAbsorptionDetector.Models;
@@ -80,7 +81,7 @@ namespace HVNAbsorptionDetector.Detection
                 if (r.Included)
                 {
                     LastSessionDetection = Detector.Detect(Session.Profile.ToDistribution());
-                    Tracker.Update(ProfileType.Session, LastSessionDetection.Zones, asOf, r.Session?.Id);
+                    Tracker.Update(ProfileType.Session, WithVolumeStart(LastSessionDetection.Zones, Session.Profile), asOf, r.Session?.Id);
                     lastSessionUpdateUtc = asOf;
                 }
             }
@@ -89,10 +90,21 @@ namespace HVNAbsorptionDetector.Detection
             {
                 Rolling.AddCompletedBar(bar);
                 LastRollingDetection = Detector.Detect(Rolling.Profile.ToDistribution());
-                Tracker.Update(ProfileType.Rolling, LastRollingDetection.Zones, asOf);
+                Tracker.Update(ProfileType.Rolling, WithVolumeStart(LastRollingDetection.Zones, Rolling.Profile), asOf);
             }
 
             return true;
+        }
+
+        /// <summary>Adds each zone's volume start: the first bar of the profile that traded inside it.</summary>
+        private static IReadOnlyList<DetectedZone> WithVolumeStart(IReadOnlyList<DetectedZone> zones, VolumeProfile profile)
+        {
+            if (zones.Count == 0)
+                return zones;
+            var result = new DetectedZone[zones.Count];
+            for (int i = 0; i < zones.Count; i++)
+                result[i] = zones[i] with { VolumeStartUtc = profile.FirstTradedUtc(zones[i].LowerTick, zones[i].UpperTick) };
+            return result;
         }
     }
 }

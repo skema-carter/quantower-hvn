@@ -194,11 +194,14 @@ namespace HVNAbsorptionDetector.Data
         }
     }
 
-    /// <summary>Bubble size: area proportional to size, so a trade 4× the minimum has twice the radius.</summary>
+    /// <summary>
+    /// Bubble size: area proportional to size, so a trade 4× the minimum has twice the radius. Radius = BaseRadius × scale ×
+    /// sqrt(size / minimum), capped at MaxRadius × scale (default scale 4: 20 px at the minimum, at most 60 px).
+    /// </summary>
     public static class LargeTradeBubble
     {
         public const float BaseRadius = 5f;
-        public const float MaxRadius = 40f;
+        public const float MaxRadius = 15f;
 
         public static float Radius(double quantity, double minQuantity, double scale)
         {

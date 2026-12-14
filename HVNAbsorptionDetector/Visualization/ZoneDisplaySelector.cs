@@ -6,8 +6,9 @@ using HVNAbsorptionDetector.Models;
 namespace HVNAbsorptionDetector.Visualization
 {
     /// <summary>
-    /// Chooses which zones to draw (platform independent). A zone is drawn from the moment it became
-    /// usable (EstablishedAt, or CreatedAt for candidates) until it was retired (or the right edge).
+    /// Chooses which zones to draw (platform independent). A zone is drawn from where its volume began
+    /// (<see cref="DrawStart"/>, lighter) and at full strength from the moment it became usable
+    /// (<see cref="DisplayStart"/>) until it was retired (or the right edge).
     /// </summary>
     public static class ZoneDisplaySelector
     {
@@ -37,7 +38,7 @@ namespace HVNAbsorptionDetector.Visualization
             return zones
                 .Where(z => z.IsEstablished || (showCandidates && z.IsActive))
                 .Where(z => z.IsActive || showRetired)
-                .Where(z => DisplayStart(z) <= visibleToUtc && (z.RetiredAt ?? DateTime.MaxValue) >= visibleFromUtc)
+                .Where(z => DrawStart(z) <= visibleToUtc && (z.RetiredAt ?? DateTime.MaxValue) >= visibleFromUtc)
                 .OrderByDescending(z => z.IsActive)
                 .ThenByDescending(z => z.IsEstablished)
                 .ThenByDescending(z => z.Strength)
@@ -50,5 +51,15 @@ namespace HVNAbsorptionDetector.Visualization
         /// <summary>Time from which a zone may be drawn: never before it was known.</summary>
         public static DateTime DisplayStart(HVNZone zone)
             => zone.IsEstablished && zone.EstablishedAt.HasValue ? zone.EstablishedAt.Value : zone.CreatedAt;
+
+        /// <summary>
+        /// Time from which a zone is drawn at all: where its volume began (<see cref="HVNZone.VolumeStartUtc"/>), never later
+        /// than <see cref="DisplayStart"/>. The part before DisplayStart is the zone forming; it was not usable then.
+        /// </summary>
+        public static DateTime DrawStart(HVNZone zone)
+        {
+            var usable = DisplayStart(zone);
+            return zone.VolumeStartUtc.HasValue && zone.VolumeStartUtc.Value < usable ? zone.VolumeStartUtc.Value : usable;
+        }
     }
 }

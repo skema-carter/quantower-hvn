@@ -50,6 +50,12 @@ namespace HVNAbsorptionDetector.Models
         /// <summary>Close time of the completed bar after which the zone was first detected.</summary>
         public DateTime CreatedAt { get; init; }
 
+        /// <summary>
+        /// Open time of the earliest bar, in the profile the zone was first detected in, that traded inside the zone: where
+        /// its volume began. Fixed at creation (never repainted). Display only; the zone is usable from EstablishedAt.
+        /// </summary>
+        public DateTime? VolumeStartUtc { get; init; }
+
         /// <summary>Close time of the completed bar whose profile last updated this zone.</summary>
         public DateTime LastUpdatedAt { get; init; }
 

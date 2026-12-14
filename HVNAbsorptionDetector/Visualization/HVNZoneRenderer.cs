@@ -49,11 +49,15 @@ namespace HVNAbsorptionDetector.Visualization
             // Retired and weaker zones first, so active/stronger zones are drawn on top.
             foreach (var z in zones.OrderBy(z => z.IsActive).ThenBy(z => z.Strength))
             {
-                float x1 = (float)conv.GetChartX(ZoneDisplaySelector.DisplayStart(z));
+                float x0 = (float)conv.GetChartX(ZoneDisplaySelector.DrawStart(z));    // where its volume began
+                float x1 = (float)conv.GetChartX(ZoneDisplaySelector.DisplayStart(z)); // usable from here
                 float x2 = z.RetiredAt.HasValue ? (float)conv.GetChartX(z.RetiredAt.Value) : client.Right;
+                if (x0 > x1) x0 = x1;
+                x0 = Math.Max(x0, client.Left);
                 x1 = Math.Max(x1, client.Left);
                 x2 = Math.Min(x2, client.Right);
-                if (x2 - x1 < 1f)
+                if (x1 > x2) x1 = x2;
+                if (x2 - x0 < 1f)
                     continue;
 
                 float yTop = (float)conv.GetChartY(z.UpperPrice + tickSize / 2.0);
@@ -68,6 +72,18 @@ namespace HVNAbsorptionDetector.Visualization
                 if (!z.IsEstablished) fade *= 0.5;
                 Color baseColor = z.ProfileSource == ProfileType.Session ? SessionColor : RollingColor;
 
+                // Forming part (volume building, zone not yet usable): lighter fill, faint dashed edges.
+                if (x1 - x0 >= 1f)
+                {
+                    using (var formingFill = new SolidBrush(Color.FromArgb(Alpha((8 + 34 * intensity) * fade), baseColor)))
+                        g.FillRectangle(formingFill, x0, yTop, x1 - x0, yBottom - yTop);
+                    using (var formingPen = new Pen(Color.FromArgb(Alpha((60 + 70 * intensity) * fade), baseColor), 1f) { DashStyle = DashStyle.Dash })
+                    {
+                        g.DrawLine(formingPen, x0, yTop, x1, yTop);
+                        g.DrawLine(formingPen, x0, yBottom, x1, yBottom);
+                    }
+                }
+
                 using (var fill = new SolidBrush(Color.FromArgb(Alpha((12 + 68 * intensity) * fade), baseColor)))
                     g.FillRectangle(fill, x1, yTop, x2 - x1, yBottom - yTop);
 
@@ -78,17 +94,18 @@ namespace HVNAbsorptionDetector.Visualization
                     else if (!z.IsActive) border.DashStyle = DashStyle.Dot;
                     g.DrawLine(border, x1, yTop, x2, yTop);
                     g.DrawLine(border, x1, yBottom, x2, yBottom);
-                    g.DrawLine(border, x1, yTop, x1, yBottom); // left edge = moment the zone became usable
+                    if (x1 - x0 < 1f)
+                        g.DrawLine(border, x1, yTop, x1, yBottom); // left edge = moment the zone became usable
                 }
 
                 float yPeak = (float)conv.GetChartY(z.PeakPrice);
                 using (var peakPen = new Pen(Color.FromArgb(Alpha(255 * fade), Lighten(baseColor, 0.45)), 1.5f) { DashStyle = DashStyle.Dash })
-                    g.DrawLine(peakPen, x1, yPeak, x2, yPeak);
+                    g.DrawLine(peakPen, x0, yPeak, x2, yPeak);
 
                 if (showLabels)
                     DrawLabel(g, z, formatPrice, x1, x2, yTop, Lighten(baseColor, 0.3), fade);
 
-                if (mouse.X >= x1 && mouse.X <= x2 && mouse.Y >= yTop - 1 && mouse.Y <= yBottom + 1)
+                if (mouse.X >= x0 && mouse.X <= x2 && mouse.Y >= yTop - 1 && mouse.Y <= yBottom + 1)
                     hovered = z; // last match = top-most drawn zone
             }
 
@@ -99,7 +116,7 @@ namespace HVNAbsorptionDetector.Visualization
         public void RenderStatus(Graphics g, Rectangle client, IReadOnlyList<string> lines, int warningsFromIndex)
         {
             float x = client.Left + 6;
-            float y = client.Top + 22; // below the chart's own symbol caption
+            float y = client.Top + 44; // below the chart's symbol caption and the indicator's own name label
             for (int i = 0; i < lines.Count; i++)
             {
                 g.DrawString(lines[i], statusFont, shadowBrush, x + 1, y + 1);
@@ -140,6 +157,7 @@ namespace HVNAbsorptionDetector.Visualization
                 string.Format(c, "Volume  {0:N0}   RV {1:0.00}   Prom {2:0.00}", z.TotalVolume, z.RelativeVolume, z.Prominence),
                 string.Format(c, "Strength {0:0.00}   Rank {1}", z.Strength, z.Rank),
                 $"Status  {(z.IsEstablished ? "ESTABLISHED" : "candidate")}, {(z.IsActive ? "active" : "retired")}{(z.IsLocked ? ", LOCKED" : string.Empty)}",
+                $"Vol. from {(z.VolumeStartUtc.HasValue ? formatTime(z.VolumeStartUtc.Value) : "-")}  (lighter until established)",
                 $"Created {formatTime(z.CreatedAt)}",
                 $"Estab.  {(z.EstablishedAt.HasValue ? formatTime(z.EstablishedAt.Value) : "-")}",
                 $"Updated {formatTime(z.LastUpdatedAt)}",

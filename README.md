@@ -66,7 +66,7 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Retirement bars | 3 | Number of consecutive snapshots a zone can be missing before it is retired. |
 | Maximum displayed zones | 12 | Cap on drawn zones. Active zones come first, then the strongest, then the most recently retired. |
 | Show candidate zones | off | Also draw unconfirmed zones (dashed, faint). |
-| Show retired zones | on | Draw zones that are no longer active (dotted, faded), from establishment to retirement. |
+| Show retired zones | on | Draw zones that are no longer active (dotted, faded), from where their volume began to retirement. |
 | Show zone labels | on | Label at the right end: `S/R peak RV x P y`. |
 | Show status / data capability | on | Status lines at the top-left: bar count, zone counts, session template, data-capability warnings. |
 | Show live trade / order-flow status | on | Adds the live-trade lines to the status block (§10.7). Only works while *Show status* is on. |
@@ -80,9 +80,9 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Absorption: confirm on completed-bar close | off | Off: a candidate is confirmed by a **trade** at the confirmation distance. On: it is confirmed only by a **completed bar closing** at that distance (§15.5). |
 | Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). |
 | Large trades: show bubbles | on | Draw large aggressive live trades as bubbles (§16.1). |
-| Large trade minimum size (contracts) | 25 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
+| Large trade minimum size (contracts) | 100 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
 | Large trade merge window (ms) | 5 | Same-side prints at most this far apart are merged into one trade. 0 merges identical timestamps only. |
-| Large trade bubble scale | 1.0 | Multiplies every bubble's radius. |
+| Large trade bubble scale | 4.0 | Multiplies every bubble's radius (0.25–10). At 4.0, a trade at the minimum size is 20 px in radius and the largest are capped at 60 px. |
 
 Hard-coded, documented defaults that are not exposed in the UI:
 - Volume epsilon ε = 1 contract, and 500 retired zones kept per source.
@@ -121,7 +121,7 @@ The session **POC** is the level with the highest total volume. Ties go to the l
 - Live trade data **never** changes HVN zones, their boundaries or their lifecycle. It goes into a separate processor.
 - Bars must arrive in strict chronological order. The engines, the pipeline and the tracker all reject older or repeated bars.
 - Historical bars are replayed through `HVNPipeline.ProcessCompletedBar` one at a time. This is the same call live bars use, so history and live follow identical rules.
-- `CreatedAt`, `LastUpdatedAt` and `EstablishedAt` are **bar close times**. A zone is established only after `ConfirmationBars` consecutive detections, and `EstablishedAt` is the close of the confirming bar. It never depends on a later bar. On the chart, a zone is drawn starting at `EstablishedAt`.
+- `CreatedAt`, `LastUpdatedAt` and `EstablishedAt` are **bar close times**. A zone is established only after `ConfirmationBars` consecutive detections, and `EstablishedAt` is the close of the confirming bar. It never depends on a later bar. On the chart, a zone is drawn at full strength from `EstablishedAt`. Before that it is drawn lighter, back to `VolumeStartUtc`: the open of the earliest bar in its source profile that traded inside the zone, taken when the zone was first detected. That value comes only from bars up to that point, and is fixed from then on. It is for display only: nothing uses a zone before `EstablishedAt`.
 - `HVNZone` is an immutable record: each update creates a new instance, so a snapshot that has been handed out never changes.
 - **Interaction groundwork (for Task 003):**
   - `HVNZoneTracker.BeginInteraction(id, t)` only works if the zone `IsEstablishedAsOf(t)`. It returns a frozen `ZoneSnapshot` and locks the zone.
@@ -186,7 +186,7 @@ The indicator measures what the provider actually delivers. It reports the resul
    - Stronger zones are more opaque, and the top-3 active zones have thicker borders.
    - Compare with Quantower's built-in Volume Profile (session) for the same day: the major HVNs should line up with blue zones.
 6. **Tooltip.** Hover a zone. Check the Id (`S-…`/`R-…`), source, range, peak, RV, prominence, and Created/Established times.
-7. **Look-ahead.** Scroll back. Each zone's left edge must sit at or after its *Established* time and never before it. Session zones from the previous day must end at 18:00 ET.
+7. **Look-ahead.** Scroll back. Each zone is drawn **at full strength** only from its *Established* time. The lighter part to its left shows where its volume began (tooltip: *Vol. from*), and it was not usable then. Session zones from the previous day must end at 18:00 ET.
 8. **Session reset.** Around 17:00–18:00 ET, the old session's zones stop and new blue zones appear only after enough bars of the new session.
 9. **Live.** Leave the chart running for ~10 minutes. The bar count increases by one per minute, and no zone changes on ticks.
 10. **Settings.** Change one setting at a time and confirm the effect:
@@ -698,11 +698,11 @@ Added after Task 003, so that order flow and absorption signals can be read on t
   - each print follows the previous one by at most the *merge window* (5 ms).
   
   Prints with no aggressor side are never merged.
-- **Shown** when the merged size is at least the *minimum size* (25). A trade that is still merging is drawn immediately and grows.
+- **Shown** when the merged size is at least the *minimum size* (100). A trade that is still merging is drawn immediately and grows.
 - **Drawing:**
   - The bubble sits at the trade's time and its volume-weighted average price.
   - **Green** = aggressive buy (lifted the offer). **Red** = aggressive sell (hit the bid). **Grey** = no side.
-  - The area is proportional to size, so 4× the minimum gives 2× the radius, capped at 40 px × scale.
+  - The area is proportional to size, so 4× the minimum gives 2× the radius, capped at 15 px × scale (60 px at the default scale of 4).
   - The size is written inside bubbles of radius 10 px or more.
   - A **sweep** across several prices also gets a thin vertical line over the swept range.
 - **Hover** a bubble to see the side, size, average price, swept range, number of prints and time (chart time zone, milliseconds).
@@ -725,7 +725,7 @@ Markers are drawn in gold at the candidate's time and reference price:
 
 ### 16.3 Verification
 
-- **Unit tests** (`LargeTradeTests.cs`, 13). They cover:
+- **Unit tests** (`LargeTradeTests.cs`, 13; `ZoneVolumeStartTests.cs`, 6). They cover:
   - minimum size;
   - single prints;
   - merged sweeps (VWAP, range, prints, times);
@@ -739,6 +739,11 @@ Markers are drawn in gold at the candidate's time and reference price:
   - duplicates not doubling a bubble;
   - the marker lifecycle (confirmed and expired) from a real engine run;
   - resolved markers never changing, and the marker store bound.
+  - the profile's first-traded time per price range, including rolling expiry;
+  - zones keeping their volume start from creation, and rejecting a volume start after creation;
+  - zones are never drawn at full strength before they were established;
+  - a zone is selected when only its forming part is visible;
+  - pipeline zones never start after creation.
 - **Offline render probe.** The real `OrderFlowRenderer` drew onto a bitmap through proxies of Quantower's `IChartWindow` and its coordinates converter. Pixel checks passed for:
   - green, red and grey bubbles;
   - the sweep line;
@@ -746,3 +751,10 @@ Markers are drawn in gold at the candidate's time and reference price:
   - the hollow candidate and the grey expired marker;
   - both tooltips.
 - **Not yet checked live.** `GetChartX` was verified in Task 001 at bar boundaries only. Whether Quantower places a time *inside* a 1-minute bar proportionally or at the bar's start must be confirmed on a live chart. If it uses the bar's start, all of a minute's bubbles stack in one column.
+
+### 16.4 Display updates
+
+- **Zones start where their volume began.** Each zone is drawn from `VolumeStartUtc` (§5) instead of starting abruptly at its establishment. Until `EstablishedAt` it is lighter, with faint dashed edges, because it was still forming and was not usable. From then on it is drawn at full strength. Hover a zone to see *Vol. from*.
+- **Status text** starts one line lower (44 px below the chart's top), so it no longer runs under Quantower's own indicator-name label.
+- **Bubbles** default to a minimum size of 100 contracts and a scale of 4.0. A saved chart keeps the values it was saved with.
+- **Changing any setting re-initializes the indicator.** Bubbles and absorption markers collected so far are cleared, because they come from live trades only.

@@ -57,6 +57,10 @@ namespace HVNAbsorptionDetector.Models
 
         private readonly Dictionary<long, LevelVolume> levels = new Dictionary<long, LevelVolume>();
 
+        // Open times of the bars in this profile that traded at each tick, oldest first. Bars leave a rolling profile
+        // oldest-first, so the bar being removed is always at the front of its ticks' queues.
+        private readonly Dictionary<long, Queue<DateTime>> tradedBars = new Dictionary<long, Queue<DateTime>>();
+
         private bool rangeDirty = true;
         private long minTick;
         private long maxTick;
@@ -167,8 +171,33 @@ namespace HVNAbsorptionDetector.Models
             }
         }
 
-        internal void AddLevel(long tick, LevelVolume volume)
+        /// <summary>
+        /// Earliest open time of a bar in this profile that traded inside [<paramref name="lowerTick"/>, <paramref name="upperTick"/>],
+        /// or null. Used to draw an HVN zone from where its volume began.
+        /// </summary>
+        public DateTime? FirstTradedUtc(long lowerTick, long upperTick)
         {
+            DateTime? first = null;
+            if (upperTick - lowerTick > 100_000)
+                return null;
+            for (long t = lowerTick; t <= upperTick; t++)
+            {
+                if (tradedBars.TryGetValue(t, out var q) && q.Count > 0 && (!first.HasValue || q.Peek() < first.Value))
+                    first = q.Peek();
+            }
+
+            return first;
+        }
+
+        internal void AddLevel(long tick, LevelVolume volume, DateTime? barOpenUtc = null)
+        {
+            if (barOpenUtc.HasValue)
+            {
+                if (!tradedBars.TryGetValue(tick, out var q))
+                    tradedBars[tick] = q = new Queue<DateTime>();
+                q.Enqueue(barOpenUtc.Value);
+            }
+
             if (levels.TryGetValue(tick, out var existing))
             {
                 levels[tick] = existing.Add(volume);
@@ -186,8 +215,16 @@ namespace HVNAbsorptionDetector.Models
             Delta += volume.Delta;
         }
 
-        internal void SubtractLevel(long tick, LevelVolume volume)
+        internal void SubtractLevel(long tick, LevelVolume volume, DateTime? barOpenUtc = null)
         {
+            if (barOpenUtc.HasValue && tradedBars.TryGetValue(tick, out var q))
+            {
+                if (q.Count > 0 && q.Peek() == barOpenUtc.Value)
+                    q.Dequeue();
+                if (q.Count == 0)
+                    tradedBars.Remove(tick);
+            }
+
             if (!levels.TryGetValue(tick, out var existing))
                 throw new InvalidOperationException($"Cannot remove volume from tick {tick}: level not present in {Type} profile.");
 
@@ -217,6 +254,7 @@ namespace HVNAbsorptionDetector.Models
         internal void Clear()
         {
             levels.Clear();
+            tradedBars.Clear();
             rangeDirty = true;
             hasStepOrigin = false;
             stepOrigin = 0;

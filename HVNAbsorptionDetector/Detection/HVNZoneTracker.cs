@@ -293,6 +293,7 @@ namespace HVNAbsorptionDetector.Detection
                 ProfileSource = source,
                 SessionId = source == ProfileType.Session ? sessionId : null,
                 CreatedAt = asOfUtc,
+                VolumeStartUtc = d.VolumeStartUtc.HasValue && d.VolumeStartUtc.Value <= asOfUtc ? d.VolumeStartUtc : null,
                 IsActive = true,
                 Version = 0,
             };

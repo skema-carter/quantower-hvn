@@ -160,13 +160,13 @@ namespace HVNAbsorptionDetector.Indicators
         public bool ShowLargeTrades { get; set; } = true;
 
         [InputParameter("Large trade minimum size (contracts)", 81, 1, 100000, 1, 0)]
-        public int LargeTradeMinSize { get; set; } = 25;
+        public int LargeTradeMinSize { get; set; } = 100;
 
         [InputParameter("Large trade merge window (ms)", 82, 0, 1000, 1, 0)]
         public int LargeTradeMergeMs { get; set; } = 5;
 
-        [InputParameter("Large trade bubble scale", 83, 0.25, 4.0, 0.25, 2)]
-        public double LargeTradeBubbleScale { get; set; } = 1.0;
+        [InputParameter("Large trade bubble scale", 83, 0.25, 10.0, 0.25, 2)]
+        public double LargeTradeBubbleScale { get; set; } = 4.0;
 
         // ------------------------------------------------------------------ State
         private const int DrainBatchSize = 4096;

@@ -46,7 +46,7 @@ namespace HVNAbsorptionDetector.Data
         protected void AddToProfile(ProfileBarData bar)
         {
             foreach (var level in bar.Levels)
-                Profile.AddLevel(level.Tick, level.Volume);
+                Profile.AddLevel(level.Tick, level.Volume, bar.OpenTimeUtc);
 
             Profile.BarCount++;
             if (!Profile.FirstBarOpenUtc.HasValue)
@@ -57,7 +57,7 @@ namespace HVNAbsorptionDetector.Data
         protected void RemoveFromProfile(ProfileBarData bar, ProfileBarData? newOldest)
         {
             foreach (var level in bar.Levels)
-                Profile.SubtractLevel(level.Tick, level.Volume);
+                Profile.SubtractLevel(level.Tick, level.Volume, bar.OpenTimeUtc);
 
             Profile.BarCount--;
             Profile.FirstBarOpenUtc = newOldest?.OpenTimeUtc;
