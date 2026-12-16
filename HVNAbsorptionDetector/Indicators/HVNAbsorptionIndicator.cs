@@ -95,6 +95,12 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Zone boundary level (fraction of prominence)", 37, 0.05, 0.95, 0.05, 2)]
         public double BoundaryFraction { get; set; } = 0.5;
 
+        [InputParameter("Keep zone while relative volume >= (hysteresis)", 38, 1.0, 50.0, 0.05, 2)]
+        public double KeepRelativeVolumeThreshold { get; set; } = 1.2;
+
+        [InputParameter("Keep zone while prominence >= (hysteresis)", 39, 0.0, 50.0, 0.05, 2)]
+        public double KeepMinProminence { get; set; } = 0.15;
+
         [InputParameter("Confirmation bars (to establish)", 40, 1, 500, 1, 0)]
         public int ConfirmationBars { get; set; } = 3;
 
@@ -725,6 +731,8 @@ namespace HVNAbsorptionDetector.Indicators
                 MinZoneWidthTicks = MinZoneWidthTicks,
                 LocalWindowTicks = LocalWindowTicks,
                 BoundaryFraction = BoundaryFraction,
+                KeepRelativeVolumeThreshold = KeepRelativeVolumeThreshold,
+                KeepMinProminence = KeepMinProminence,
                 ConfirmationBars = ConfirmationBars,
                 RetirementBars = RetirementBars,
                 MaxDisplayedZones = MaxDisplayedZones,

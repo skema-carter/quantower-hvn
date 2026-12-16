@@ -156,7 +156,7 @@ namespace HVNAbsorptionDetector.Visualization
                 $"Peak    {formatPrice(z.PeakPrice)}",
                 string.Format(c, "Volume  {0:N0}   RV {1:0.00}   Prom {2:0.00}", z.TotalVolume, z.RelativeVolume, z.Prominence),
                 string.Format(c, "Strength {0:0.00}   Rank {1}", z.Strength, z.Rank),
-                $"Status  {(z.IsEstablished ? "ESTABLISHED" : "candidate")}, {(z.IsActive ? "active" : "retired")}{(z.IsLocked ? ", LOCKED" : string.Empty)}",
+                $"Status  {(z.IsEstablished ? "ESTABLISHED" : "candidate")}, {(z.IsActive ? "active" : "retired")}{(z.IsHeld ? ", HELD (below create threshold)" : string.Empty)}{(z.IsLocked ? ", LOCKED" : string.Empty)}",
                 $"Vol. from {(z.VolumeStartUtc.HasValue ? formatTime(z.VolumeStartUtc.Value) : "-")}  (lighter until established)",
                 $"Created {formatTime(z.CreatedAt)}",
                 $"Estab.  {(z.EstablishedAt.HasValue ? formatTime(z.EstablishedAt.Value) : "-")}",

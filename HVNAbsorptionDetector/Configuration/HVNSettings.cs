@@ -37,6 +37,19 @@ namespace HVNAbsorptionDetector.Configuration
         public int SmoothingRadiusTicks { get; set; } = 3;
         public double RelativeVolumeThreshold { get; set; } = 1.5;
         public double MinProminence { get; set; } = 0.30;
+
+        /// <summary>
+        /// Hysteresis. An ESTABLISHED zone that no longer meets RelativeVolumeThreshold / MinProminence stays active
+        /// ("held") while its node still has relative volume at or above this value and prominence at or above
+        /// <see cref="KeepMinProminence"/>. New zones always need the full thresholds. Equal to the create thresholds = off.
+        /// </summary>
+        public double KeepRelativeVolumeThreshold { get; set; } = 1.2;
+
+        /// <summary>Hysteresis: prominence an established zone needs to stay active. See <see cref="KeepRelativeVolumeThreshold"/>.</summary>
+        public double KeepMinProminence { get; set; } = 0.15;
+
+        /// <summary>True when the keep thresholds are below the create thresholds.</summary>
+        public bool HysteresisEnabled => KeepRelativeVolumeThreshold < RelativeVolumeThreshold || KeepMinProminence < MinProminence;
         public int MergeDistanceTicks { get; set; } = 2;
         public int MinZoneWidthTicks { get; set; } = 1;
 
@@ -78,6 +91,8 @@ namespace HVNAbsorptionDetector.Configuration
             s.SmoothingRadiusTicks = Clamp(s.SmoothingRadiusTicks, 0, 100);
             s.RelativeVolumeThreshold = ClampFinite(s.RelativeVolumeThreshold, 0.0, 1000.0, 1.5);
             s.MinProminence = ClampFinite(s.MinProminence, 0.0, 1000.0, 0.30);
+            s.KeepRelativeVolumeThreshold = ClampFinite(s.KeepRelativeVolumeThreshold, 0.0, s.RelativeVolumeThreshold, Math.Min(1.2, s.RelativeVolumeThreshold));
+            s.KeepMinProminence = ClampFinite(s.KeepMinProminence, 0.0, s.MinProminence, Math.Min(0.15, s.MinProminence));
             s.MergeDistanceTicks = Clamp(s.MergeDistanceTicks, 0, 1000);
             s.MinZoneWidthTicks = Clamp(s.MinZoneWidthTicks, 1, 1000);
             s.LocalWindowTicks = Clamp(s.LocalWindowTicks, 1, 10_000);

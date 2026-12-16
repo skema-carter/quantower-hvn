@@ -52,6 +52,7 @@ namespace HVNAbsorptionDetector.Detection
             public int Misses;
             public DetectedZone? Pending;
             public DateTime PendingAsOf;
+            public bool PendingHeld;
             public bool RetirePending;
             public DateTime RetirePendingAt;
         }
@@ -81,6 +82,9 @@ namespace HVNAbsorptionDetector.Detection
         /// </summary>
         public long Revision { get; private set; }
 
+        /// <summary>Number of updates in which an established zone was kept only by the hysteresis (keep) thresholds.</summary>
+        public long HeldUpdates { get; private set; }
+
         public HVNZoneTracker(HVNSettings settings, TickNormalizer normalizer)
         {
             if (settings == null) throw new ArgumentNullException(nameof(settings));
@@ -89,7 +93,14 @@ namespace HVNAbsorptionDetector.Detection
         }
 
         /// <summary>Applies one detection snapshot computed from completed bars up to <paramref name="asOfUtc"/>.</summary>
-        public void Update(ProfileType source, IReadOnlyList<DetectedZone> detected, DateTime asOfUtc, string? sessionId = null)
+        /// <param name="keepDetected">
+        /// Optional hysteresis: the same profile detected at the (lower) keep thresholds. An ESTABLISHED zone that no full
+        /// detection matched stays active ("held") when one of these overlaps it, so a node hovering around the threshold
+        /// does not flicker. These detections never create zones, never make a candidate established, and are never used
+        /// when they overlap a full detection (so a held zone cannot spread onto a neighbouring qualified node).
+        /// </param>
+        public void Update(ProfileType source, IReadOnlyList<DetectedZone> detected, DateTime asOfUtc, string? sessionId = null,
+            IReadOnlyList<DetectedZone>? keepDetected = null)
         {
             if (detected == null) throw new ArgumentNullException(nameof(detected));
             CheckChronology(source, asOfUtc);
@@ -132,10 +143,58 @@ namespace HVNAbsorptionDetector.Detection
                 }
             }
 
+            // Hysteresis: keep detections that do not overlap any full detection may hold an unmatched established zone.
+            bool[]? keepUsed = null;
+            if (keepDetected != null && keepDetected.Count > 0)
+            {
+                keepUsed = new bool[keepDetected.Count];
+                for (int k = 0; k < keepDetected.Count; k++)
+                {
+                    foreach (var d in detected)
+                    {
+                        if (Overlap(keepDetected[k].LowerTick, keepDetected[k].UpperTick, d.LowerTick, d.UpperTick) > 0)
+                        {
+                            keepUsed[k] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
             for (int i = 0; i < states.Count; i++)
             {
-                if (!matched[i])
-                    Miss(states[i], asOfUtc);
+                if (matched[i])
+                    continue;
+
+                var st = states[i];
+                if (keepUsed != null && st.Zone.IsEstablished && !st.RetirePending)
+                {
+                    int best = -1;
+                    long bestOverlap = 0, bestDistance = long.MaxValue;
+                    for (int k = 0; k < keepDetected!.Count; k++)
+                    {
+                        if (keepUsed[k])
+                            continue;
+                        long overlap = Overlap(st.Zone.LowerTick, st.Zone.UpperTick, keepDetected[k].LowerTick, keepDetected[k].UpperTick);
+                        long distance = Math.Abs(st.Zone.PeakTick - keepDetected[k].PeakTick);
+                        if (overlap > 0 && (overlap > bestOverlap || (overlap == bestOverlap && distance < bestDistance)))
+                        {
+                            best = k;
+                            bestOverlap = overlap;
+                            bestDistance = distance;
+                        }
+                    }
+
+                    if (best >= 0)
+                    {
+                        keepUsed[best] = true;
+                        HeldUpdates++;
+                        Hit(st, keepDetected[best], asOfUtc, held: true);
+                        continue;
+                    }
+                }
+
+                Miss(st, asOfUtc);
             }
 
             states.AddRange(created);
@@ -199,6 +258,7 @@ namespace HVNAbsorptionDetector.Detection
             else if (st.Pending != null)
             {
                 ApplyDetection(st, st.Pending, st.PendingAsOf);
+                st.Zone = st.Zone with { IsHeld = st.PendingHeld };
                 st.Pending = null;
                 if (st.Misses >= settings.RetirementBars)
                     Retire(st, endUtc);
@@ -306,7 +366,7 @@ namespace HVNAbsorptionDetector.Detection
             return st;
         }
 
-        private void Hit(ZoneState st, DetectedZone d, DateTime asOfUtc)
+        private void Hit(ZoneState st, DetectedZone d, DateTime asOfUtc, bool held = false)
         {
             st.Hits++;
             st.Misses = 0;
@@ -315,12 +375,17 @@ namespace HVNAbsorptionDetector.Detection
             {
                 st.Pending = d;
                 st.PendingAsOf = asOfUtc;
+                st.PendingHeld = held;
                 return;
             }
 
             ApplyDetection(st, d, asOfUtc);
+            st.Zone = st.Zone with { IsHeld = held };
             Establish(st, asOfUtc);
         }
+
+        private static long Overlap(long lower1, long upper1, long lower2, long upper2)
+            => Math.Min(upper1, upper2) - Math.Max(lower1, lower2) + 1;
 
         private void Miss(ZoneState st, DateTime asOfUtc)
         {

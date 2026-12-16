@@ -24,6 +24,14 @@ namespace HVNAbsorptionDetector.Detection
             Settings = settings.Normalized();
             Normalizer = normalizer;
             Detector = new HVNDetector(Settings);
+            if (Settings.HysteresisEnabled)
+            {
+                var keep = Settings.Clone();
+                keep.RelativeVolumeThreshold = Settings.KeepRelativeVolumeThreshold;
+                keep.MinProminence = Settings.KeepMinProminence;
+                KeepDetector = new HVNDetector(keep);
+            }
+
             Tracker = new HVNZoneTracker(Settings, normalizer);
 
             if (Settings.SessionProfileEnabled)
@@ -35,6 +43,9 @@ namespace HVNAbsorptionDetector.Detection
         public HVNSettings Settings { get; }
         public TickNormalizer Normalizer { get; }
         public HVNDetector Detector { get; }
+
+        /// <summary>Detector at the keep (hysteresis) thresholds; null when hysteresis is off.</summary>
+        public HVNDetector? KeepDetector { get; }
         public HVNZoneTracker Tracker { get; }
         public SessionProfileEngine? Session { get; }
         public RollingProfileEngine? Rolling { get; }
@@ -80,8 +91,10 @@ namespace HVNAbsorptionDetector.Detection
 
                 if (r.Included)
                 {
-                    LastSessionDetection = Detector.Detect(Session.Profile.ToDistribution());
-                    Tracker.Update(ProfileType.Session, WithVolumeStart(LastSessionDetection.Zones, Session.Profile), asOf, r.Session?.Id);
+                    var sessionDistribution = Session.Profile.ToDistribution();
+                    LastSessionDetection = Detector.Detect(sessionDistribution);
+                    Tracker.Update(ProfileType.Session, WithVolumeStart(LastSessionDetection.Zones, Session.Profile), asOf, r.Session?.Id,
+                        KeepDetector?.Detect(sessionDistribution).Zones);
                     lastSessionUpdateUtc = asOf;
                 }
             }
@@ -89,8 +102,10 @@ namespace HVNAbsorptionDetector.Detection
             if (Rolling != null)
             {
                 Rolling.AddCompletedBar(bar);
-                LastRollingDetection = Detector.Detect(Rolling.Profile.ToDistribution());
-                Tracker.Update(ProfileType.Rolling, WithVolumeStart(LastRollingDetection.Zones, Rolling.Profile), asOf);
+                var rollingDistribution = Rolling.Profile.ToDistribution();
+                LastRollingDetection = Detector.Detect(rollingDistribution);
+                Tracker.Update(ProfileType.Rolling, WithVolumeStart(LastRollingDetection.Zones, Rolling.Profile), asOf, null,
+                    KeepDetector?.Detect(rollingDistribution).Zones);
             }
 
             return true;

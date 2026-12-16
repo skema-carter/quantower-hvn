@@ -69,6 +69,12 @@ namespace HVNAbsorptionDetector.Models
 
         public bool IsActive { get; init; }
 
+        /// <summary>
+        /// True when the last update kept this established zone only through the hysteresis (keep) thresholds: it no longer
+        /// meets the full detection thresholds, but its node is still there. False after any full detection.
+        /// </summary>
+        public bool IsHeld { get; init; }
+
         /// <summary>True while an interaction holds this zone; its boundaries are frozen.</summary>
         public bool IsLocked { get; init; }
 

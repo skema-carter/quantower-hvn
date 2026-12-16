@@ -64,6 +64,8 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Zone boundary level | 0.5 | Zone edge at `Surrounding + f·(Peak − Surrounding)`. The default 0.5 gives the half-prominence width. |
 | Confirmation bars | 3 | Number of consecutive completed-bar snapshots a zone needs before it becomes **established**. |
 | Retirement bars | 3 | Number of consecutive snapshots a zone can be missing before it is retired. |
+| Keep zone while relative volume >= (hysteresis) | 1.2 | An **established** zone that no longer passes the relative-volume threshold above stays active while its node still reaches this value (§16.5). Set it equal to the relative volume threshold to turn this off. It is clamped to at most that threshold. |
+| Keep zone while prominence >= (hysteresis) | 0.15 | The same for prominence. Clamped to at most the minimum prominence. |
 | Maximum displayed zones | 12 | Cap on drawn zones. Active zones come first, then the strongest, then the most recently retired. |
 | Show candidate zones | off | Also draw unconfirmed zones (dashed, faint). |
 | Show retired zones | on | Draw zones that are no longer active (dotted, faded), from where their volume began to retirement. |
@@ -758,3 +760,37 @@ Markers are drawn in gold at the candidate's time and reference price:
 - **Status text** starts one line lower (44 px below the chart's top), so it no longer runs under Quantower's own indicator-name label.
 - **Bubbles** default to a minimum size of 100 contracts and a scale of 4.0. A saved chart keeps the values it was saved with.
 - **Changing any setting re-initializes the indicator.** Bubbles and absorption markers collected so far are cleared, because they come from live trades only.
+
+### 16.5 Zone hysteresis (keep vs create thresholds)
+
+**Why.** Zones used to disappear and come back for no visible reason. Detection uses relative thresholds (RV ≥ 1.5, prominence ≥ 0.30), and a node hovering around them passes on one bar and fails on the next. After 3 misses the zone retired. If the node then passed again, it came back as a **new** zone with a new id, and needed 3 more bars before it was established again.
+
+**What changed.** Each snapshot also runs a second detection on the same profile, at the lower **keep** thresholds (RV ≥ 1.2, prominence ≥ 0.15). This follows the tracker's normal update rules:
+- An **established** zone that no full detection matched stays active while a keep-level node overlaps it. Its range, peak, RV and prominence follow that node. It is marked **held**, and the tooltip shows `HELD (below create threshold)`.
+- Keep detections **never create** zones, and never count toward establishing a candidate. New zones still need 3 consecutive full detections.
+- A keep detection that overlaps a full detection is ignored. A held zone therefore cannot be kept alive by, or spread onto, a neighbouring node that qualifies by itself.
+- While a zone is locked by an absorption interaction, a held update is parked like any other update and applied when the interaction ends.
+- When the node falls below the keep thresholds too, the zone misses and retires as before.
+- Nothing changes about look-ahead (§5): both detections use the same completed-bar profile.
+
+**Measured effect (synthetic data, not market data).** Rolling source, 10 random-walk series of 4 140 one-minute bars each. Averages per series:
+
+| | zones created | established zones retired | flickers¹ | median established lifetime (bars) | established zones on chart (avg) | share of established zone-bars held |
+|---|---|---|---|---|---|---|
+| off (keep = create) | 23.1 | 21.1 | 4.8 | 214 | 1.28 | 0 % |
+| on (1.2 / 0.15) | 17.8 | 16.0 | 0.3 | 306 | 1.35 | 5.8 % |
+
+¹ An established zone disappears and an overlapping zone appears within 30 bars, which is the "disappears and reappears" pattern.
+
+Flickers fell by about 94 %, and zones live about 40 % longer. The number of zones on the chart barely changes, so hysteresis steadies the existing zones rather than adding more. These figures only show the mechanism works. The real effect on ES must be checked on a live chart.
+
+**Tests** (`ZoneHysteresisTests.cs`, 7). They cover:
+- holding an established zone, with the same id, then releasing it;
+- normal retirement without keep detections;
+- keep detections never creating zones or holding candidates;
+- a keep detection that overlaps a full detection holding nothing;
+- held updates parked during an interaction;
+- clamping the keep thresholds;
+- the keep detector existing only when hysteresis is on.
+
+All 223 unit tests pass, including the prefix-replay look-ahead test. The smoke test and the render probe pass as well.
