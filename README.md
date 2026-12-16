@@ -639,6 +639,10 @@ Confirmed, Invalidated, Expired and Ended are terminal states. The zone is relea
 - `DrainLiveTrades` passes every **accepted** trade to `OnTrade`. Before each batch, it reports any new queue overflows or callback errors as data loss.
 - `ProcessPendingBars` passes each completed bar to `OnCompletedBar`. This is used only in completed-bar mode.
 - One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | last: …`.
+- Two diagnostic lines below it show what the engine did with each revisit:
+  - `Revisits: n | no signal: left zone a, timed out b, zone retired c, data d | blocked by: <rule> k, …`. *Revisits* counts every time price came back into an established zone from outside. *Blocked by* counts, for revisits that ended without a candidate, the first detector rule that failed (for example *price moved through*, *low relative volume*, *no buy/sell imbalance*).
+  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> left the zone (price moved through)`. Hover a zone to match its id.
+  - These come from `InteractionEndedEvent.LastCheck`, the detector's last verdict for that interaction.
 - No alerts, sounds, log messages per signal, or orders. Chart markers for candidates and confirmations were added afterwards (§16.2).
 
 ### 15.10 No look-ahead and determinism
@@ -680,10 +684,10 @@ Run them the same way as before: `dotnet test HVNAbsorptionDetector\Tests\HVNAbs
 ### 15.13 Live test procedure (manual, not yet done)
 
 1. Build and deploy (§2) and restart Quantower. Open ES, 1-minute, and add the indicator. The status shows `Absorption (ES): waiting for live trades`, then the counts line once trades flow.
-2. During active trading, watch for `open` to rise when price re-enters a drawn, established (solid) zone from outside. It should fall back to 0 when price leaves.
+2. During active trading, watch for `open` to rise when price re-enters a drawn, established (solid) zone from outside. It should fall back to 0 when price leaves. *Revisits* should go up by one each time, and *Last revisit* should name that zone and, once price leaves, why no candidate was produced.
 3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss UTC` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
 4. Change a setting. All counts restart from 0.
-5. Record the number of candidates per session and how many of them confirmed. Use these numbers to calibrate the presets.
+5. Record the number of revisits, candidates and confirmations per session, and the *blocked by* counts. Use these numbers to calibrate the presets.
 
 ---
 

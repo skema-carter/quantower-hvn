@@ -123,6 +123,12 @@ namespace HVNAbsorptionDetector.Absorption
         public AbsorptionInteractionState FinalState { get; init; }
         public AbsorptionCloseReason Reason { get; init; }
         public string Detail { get; init; } = string.Empty;
+
+        /// <summary>
+        /// The detector's most recent verdict for this interaction: the first rule that failed (for an interaction that ended
+        /// without a candidate), or <see cref="AbsorptionCheck.Passed"/> when it produced one.
+        /// </summary>
+        public AbsorptionCheck LastCheck { get; init; }
     }
 
     /// <summary>

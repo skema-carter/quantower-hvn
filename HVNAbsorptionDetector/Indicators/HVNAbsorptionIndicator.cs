@@ -202,6 +202,11 @@ namespace HVNAbsorptionDetector.Indicators
         private long absorptionBullConfirmed, absorptionBearConfirmed;
         private string? absorptionLastSignal;
         private volatile string? absorptionStatus;
+        private long absorptionRevisits;
+        private readonly long[] absorptionNoSignalByReason = new long[8];   // indexed by AbsorptionCloseReason
+        private readonly Dictionary<AbsorptionCheck, long> absorptionNoSignalByCheck = new Dictionary<AbsorptionCheck, long>();
+        private string? absorptionLastRevisit, absorptionLastRevisitId;
+        private volatile string? absorptionRevisitStatus;
         private AbsorptionMarkerStore? absorptionMarkers;
         private volatile AbsorptionMarker[] absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
 
@@ -282,6 +287,11 @@ namespace HVNAbsorptionDetector.Indicators
                 absorptionBullConfirmed = absorptionBearConfirmed = 0;
                 absorptionLastSignal = null;
                 absorptionStatus = null;
+                absorptionRevisits = 0;
+                Array.Clear(absorptionNoSignalByReason, 0, absorptionNoSignalByReason.Length);
+                absorptionNoSignalByCheck.Clear();
+                absorptionLastRevisit = absorptionLastRevisitId = null;
+                absorptionRevisitStatus = null;
                 absorptionMarkers = null;
                 absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
                 largeTrades = null;
@@ -606,6 +616,23 @@ namespace HVNAbsorptionDetector.Indicators
                         absorptionLastSignal = string.Format(c, "{0} confirmed {1} @ {2:HH:mm:ss} UTC",
                             conf.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(conf.ConfirmationPrice), conf.TimestampUtc);
                         break;
+                    case InteractionStartedEvent started:
+                        absorptionRevisits++;
+                        absorptionLastRevisitId = started.InteractionId;
+                        absorptionLastRevisit = string.Format(c, "zone {0} entered at {1} from {2} @ {3:HH:mm:ss} UTC",
+                            started.ZoneId, FormatPrice(started.EntryPrice),
+                            started.Approach == ApproachDirection.FromBelow ? "below" : "above", started.TimestampUtc);
+                        break;
+                    case InteractionEndedEvent ended when ended.FinalState == AbsorptionInteractionState.Ended:
+                        // A revisit that ended without a candidate: record why, so a quiet status line can be read.
+                        int r = (int)ended.Reason;
+                        if (r >= 0 && r < absorptionNoSignalByReason.Length)
+                            absorptionNoSignalByReason[r]++;
+                        absorptionNoSignalByCheck.TryGetValue(ended.LastCheck, out long n);
+                        absorptionNoSignalByCheck[ended.LastCheck] = n + 1;
+                        if (ended.InteractionId == absorptionLastRevisitId && absorptionLastRevisit != null)
+                            absorptionLastRevisit += string.Format(c, " -> {0} ({1})", CloseReasonText(ended.Reason), CheckText(ended.LastCheck));
+                        break;
                 }
             }
 
@@ -618,6 +645,49 @@ namespace HVNAbsorptionDetector.Indicators
                 engine.Settings.Instrument, s.OpenInteractions, s.BullishCandidates, s.BearishCandidates,
                 absorptionBullConfirmed, absorptionBearConfirmed, s.Expirations, s.Invalidations,
                 absorptionLastSignal != null ? " | last: " + absorptionLastSignal : string.Empty);
+
+            var blockers = absorptionNoSignalByCheck.Where(kv => kv.Value > 0).OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
+                .Select(kv => string.Format(c, "{0} {1}", CheckText(kv.Key), kv.Value)).ToList();
+            absorptionRevisitStatus = string.Format(c,
+                "Revisits: {0} | no signal: left zone {1}, timed out {2}, zone retired {3}, data {4}{5}",
+                absorptionRevisits,
+                absorptionNoSignalByReason[(int)AbsorptionCloseReason.ExitedZone],
+                absorptionNoSignalByReason[(int)AbsorptionCloseReason.InteractionTimeout],
+                absorptionNoSignalByReason[(int)AbsorptionCloseReason.ZoneRetired],
+                absorptionNoSignalByReason[(int)AbsorptionCloseReason.DataQuality],
+                blockers.Count > 0 ? " | blocked by: " + string.Join(", ", blockers) : string.Empty)
+                + (absorptionLastRevisit != null ? "\nLast revisit: " + absorptionLastRevisit : string.Empty);
+        }
+
+        private static string CloseReasonText(AbsorptionCloseReason reason)
+        {
+            switch (reason)
+            {
+                case AbsorptionCloseReason.ExitedZone: return "left the zone";
+                case AbsorptionCloseReason.InteractionTimeout: return "timed out";
+                case AbsorptionCloseReason.ZoneRetired: return "zone retired";
+                case AbsorptionCloseReason.DataQuality: return "data quality";
+                default: return reason.ToString();
+            }
+        }
+
+        /// <summary>Short text for the first detector rule that failed.</summary>
+        private static string CheckText(AbsorptionCheck check)
+        {
+            switch (check)
+            {
+                case AbsorptionCheck.Passed: return "passed";
+                case AbsorptionCheck.NoTrades: return "no trades";
+                case AbsorptionCheck.ObservationTooShort: return "too short";
+                case AbsorptionCheck.InsufficientVolume: return "low volume";
+                case AbsorptionCheck.BaselineUnavailable: return "no baseline yet";
+                case AbsorptionCheck.InsufficientCoverage: return "low bid/ask coverage";
+                case AbsorptionCheck.InsufficientRelativeVolume: return "low relative volume";
+                case AbsorptionCheck.NoDirectionalImbalance: return "no buy/sell imbalance";
+                case AbsorptionCheck.InsufficientAggressiveVolume: return "low aggressive volume";
+                case AbsorptionCheck.ExcessivePriceProgress: return "price moved through";
+                default: return check.ToString();
+            }
         }
 
         // ------------------------------------------------------------------ Engine feed
@@ -925,6 +995,9 @@ namespace HVNAbsorptionDetector.Indicators
                         var absorptionLine = absorptionStatus;
                         if (absorptionLine != null)
                             liveLines.Add(absorptionLine);
+                        var revisitLines = absorptionRevisitStatus;
+                        if (absorptionLine != null && revisitLines != null)
+                            liveLines.AddRange(revisitLines.Split('\n'));
                     }
 
                     int warningsFrom;

@@ -694,6 +694,7 @@ namespace HVNAbsorptionDetector.Absorption
                 FinalState = final,
                 Reason = reason,
                 Detail = detail,
+                LastCheck = it.LastCheck,
             });
 
             // The zone may be revisited again: re-arm only from a proper approach outside it.
