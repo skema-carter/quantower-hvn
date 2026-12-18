@@ -80,7 +80,8 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Absorption engine: enabled | on | Run the Task 003 engine on live trades. It needs *Live trades: enabled*. Results appear in one status line (§15.9). |
 | Absorption preset | Auto | Thresholds per instrument (§15.6). Auto picks by symbol root: ES/MES, NQ/MNQ, GC/MGC; anything else gets the ES values. |
 | Absorption: confirm on completed-bar close | off | Off: a candidate is confirmed by a **trade** at the confirmation distance. On: it is confirmed only by a **completed bar closing** at that distance (§15.5). |
-| Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). |
+| Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). Also draws rejection signals as cyan diamonds (§16.6). |
+| Rejection signals: enabled | on | Emit a rejection signal when a revisit is pushed back out the side it came from (§16.6). |
 | Large trades: show bubbles | on | Draw large aggressive live trades as bubbles (§16.1). |
 | Large trade minimum size (contracts) | 100 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
 | Large trade merge window (ms) | 5 | Same-side prints at most this far apart are merged into one trade. 0 merges identical timestamps only. |
@@ -582,7 +583,7 @@ These are uncalibrated starting points: ES defaults, with presets for NQ and GC.
 | `MaxInteractionDuration` | 10 min | 10 min | 10 min | A monitoring interaction with no candidate ends after this |
 | `MaxConcurrentInteractions` | 16 | 16 | 16 | Bound on open interactions |
 | `ObservationWindow` | 30 s | 30 s | 30 s | Rolling window of evidence |
-| `MinObservationDuration` | 5 s | 5 s | 5 s | Minimum time at the zone, and the floor of the RV denominator |
+| `MinObservationDuration` | 3 s | 3 s | 3 s | Minimum time at the zone, and the floor of the RV denominator (5 s before 2026-12-18) |
 | `MaxObservationTrades` | 200 000 | 200 000 | 200 000 | Memory bound of one observation |
 | `MinObservationVolume` | 200 | 80 | 50 | Total contracts in the window |
 | `MinAggressiveVolume` | 120 | 50 | 30 | Contracts on the aggressive side |
@@ -599,6 +600,10 @@ These are uncalibrated starting points: ES defaults, with presets for NQ and GC.
 | `MaxCandidateLifetime` | 120 s | 120 s | 120 s | Candidates expire after this |
 | `MaxOppositeMoveTicks` | 4 | 8 | 6 | Ticks beyond the opposite boundary that invalidate a candidate |
 | `MaxPendingEvents` | 10 000 | 10 000 | 10 000 | Undrained event bound; the oldest are dropped and counted |
+| `RejectionEnabled` | on | on | on | Emit rejection signals (§16.6) |
+| `RejectionMaxTimeInZone` | 30 s | 30 s | 30 s | Longest touch that counts as a rejection; at most `ObservationWindow` |
+| `RejectionMinVolume` | 100 | 40 | 25 | Contracts traded while price was in the zone |
+| `RejectionMinAggressiveVolume` | 60 | 25 | 15 | Aggressive contracts pushing into the zone (buying from below, selling from above) |
 
 ### 15.7 State machine (one per interaction)
 
@@ -638,10 +643,10 @@ Confirmed, Invalidated, Expired and Ended are terminal states. The zone is relea
 - The engine is created in `OnInit`, on the pipeline's tracker and the live trade processor, when *Absorption engine: enabled* and *Live trades: enabled* are both on.
 - `DrainLiveTrades` passes every **accepted** trade to `OnTrade`. Before each batch, it reports any new queue overflows or callback errors as data loss.
 - `ProcessPendingBars` passes each completed bar to `OnCompletedBar`. This is used only in completed-bar mode.
-- One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | last: …`.
+- One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | rejections r bull / s bear | last: …`.
 - Two diagnostic lines below it show what the engine did with each revisit:
-  - `Revisits: n | no signal: left zone a, timed out b, zone retired c, data d | blocked by: <rule> k, …`. *Revisits* counts every time price came back into an established zone from outside. *Blocked by* counts, for revisits that ended without a candidate, the first detector rule that failed (for example *price moved through*, *low relative volume*, *no buy/sell imbalance*).
-  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> rejected (left on the side it came from), blocked by: too short`. It says *went through the zone* when price left on the far side. Hover a zone to match its id.
+  - `Revisits: n | no signal: rejected a, went through b, timed out c, zone retired d, data e | absorption blocked by: <rule> k, … | rejection blocked by: <rule> k, …`. *Revisits* counts every time price came back into an established zone from outside. The *no signal* counts cover revisits that produced neither an absorption candidate nor a rejection signal: *rejected* means price left on the side it came from, but a rejection rule failed. *Absorption blocked by* counts the first absorption rule that failed (for example *too short*, *low relative volume*, *no buy/sell imbalance*); *rejection blocked by* the first rejection rule that failed (*too long in zone*, *low volume*, *low bid/ask coverage*, *little aggression into zone*).
+  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> REJECTION signal`. Other outcomes: *rejected, but not a rejection signal (low volume), absorption blocked by: too short*; *went through the zone*; *timed out*. Hover a zone to match its id.
   - `Saw: 2.3 s in zone | vol 140 (buy 95 / sell 45, delta +50) | rel. volume 1.4x | moved up 1 / down 3 ticks`: what the detector measured at its last evaluation of that revisit, over the last 30 s at most.
   - These come from `InteractionEndedEvent.LastCheck`, `LastMetrics` and `ExitedTowardApproach`.
 - No alerts, sounds, log messages per signal, or orders. Chart markers for candidates and confirmations were added afterwards (§16.2).
@@ -799,3 +804,50 @@ Flickers fell by about 94 %, and zones live about 40 % longer. The number of zon
 - the keep detector existing only when hysteresis is on.
 
 All 223 unit tests pass, including the prefix-replay look-ahead test. The smoke test and the render probe pass as well.
+
+### 16.6 Rejection signal
+
+**Why.** Live on 2026-12-18, price poked into a session zone from below for under 5 seconds and was pushed straight back out. It looked like a clean rejection, but it was not an absorption candidate: absorption needs price to *stall* in the zone for a minimum time while aggression fails to move it. A fast touch-and-reject is a different pattern, so it now has its own signal. At the same time, the absorption minimum time in the zone (`MinObservationDuration`) went from 5 s to 3 s.
+
+**Definition.** A revisit of an established zone produces a rejection signal when all of these hold:
+1. It leaves the zone on the side it came from, more than `ExitDistanceTicks` beyond the edge (from below → back out below).
+2. It never became an absorption candidate. Once there is a candidate, the confirmation rules (§15.5) decide what happens.
+3. Time in the zone ≤ `RejectionMaxTimeInZone` (30 s).
+4. Volume traded while in the zone ≥ `RejectionMinVolume` (ES 100, NQ 40, GC 25).
+5. Bid/ask coverage of that volume ≥ `MinAggressorCoverage` (90 %).
+6. Aggressive volume **into** the zone ≥ `RejectionMinAggressiveVolume` (ES 60, NQ 25, GC 15): buying for a revisit from below, selling from above. Someone tried to push through and failed.
+
+From below, the signal is **bearish** (buyers pushed back out below). From above, it is **bullish**. The minimums are half the absorption ones, because a rejection is brief. They are uncalibrated starting points.
+
+**No look-ahead.** The signal is decided on the trade that leaves the zone, from the revisit's own trades before that trade. The exiting trade is not counted in the volumes. There is no separate confirmation stage: price leaving the zone is the reaction.
+
+**On the chart.** A cyan diamond sits just outside the zone edge price came from, at the time price left. An arrow points the way price was pushed. Hover it to see:
+- entry and exit price and time, and the time in the zone;
+- the deepest price reached and how many ticks into the zone that was;
+- buy and sell volume, delta, and the aggressive volume into the zone.
+
+It is drawn when *Absorption: show markers on chart* is on. The status line counts `rejections b bull / s bear`, and *last:* shows the newest signal.
+
+**Event.** `RejectionSignal` (id `ABS-R-…`) is emitted before the interaction's `InteractionEndedEvent`. That event carries `RejectionCheck`, the first rejection rule that failed (or `Passed`), and `RejectionSignalId`.
+
+**Tests** (`AbsorptionRejectionTests.cs`, 12). They cover:
+- bearish and bullish rejections, with every field checked;
+- going through the zone is not a rejection;
+- too long in the zone, too little volume, no aggression into the zone, and unclassified volume each block the signal;
+- disabled means not evaluated;
+- an absorption candidate is never also a rejection;
+- every prefix of a trade stream gives a prefix of the events, and the signal appears exactly when the exiting trade arrives;
+- markers are stored separately and bounded;
+- presets and normalization.
+
+A mutation check broke the logic six ways, and every one was caught:
+- any exit side counts;
+- no aggression rule;
+- no time rule;
+- swapped direction;
+- wrong aggressive side;
+- the disabled setting ignored.
+
+The render probe checks the bearish and bullish markers' position, arrow direction and tooltip. All 237 unit tests, the smoke test and the render probe pass.
+
+**Using it on NQ.** The *Absorption preset* is *Auto* by default, so an NQ or MNQ chart uses the NQ column of §15.6 automatically. The HVN zone settings (§3) are not per instrument. They are in ticks and were chosen for ES, and NQ covers several times more ticks per session. Before trading NQ, check its zones on a chart. A larger smoothing radius and local window will probably be needed. The large-trade minimum size (100) is also an ES value: NQ trades fewer contracts, so start lower there.

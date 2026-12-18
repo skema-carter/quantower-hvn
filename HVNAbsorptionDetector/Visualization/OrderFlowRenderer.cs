@@ -18,6 +18,7 @@ namespace HVNAbsorptionDetector.Visualization
     /// Area is proportional to size. A sweep across several prices also gets a thin vertical line over its price range.
     /// Absorption markers (gold): ▲ under the price = bullish, ▼ above the price = bearish. Outline = candidate,
     /// filled + dashed line to the confirmation point = confirmed, grey outline = expired or invalidated.
+    /// Rejection markers (cyan diamond + arrow) sit just outside the zone edge price came from, at the exit time.
     /// Hovering a bubble or marker shows its details.
     /// </remarks>
     internal sealed class OrderFlowRenderer : IDisposable
@@ -27,11 +28,13 @@ namespace HVNAbsorptionDetector.Visualization
         public static readonly Color UnknownColor = Color.FromArgb(150, 150, 150);
         public static readonly Color AbsorptionColor = Color.FromArgb(255, 200, 0);
         public static readonly Color ResolvedColor = Color.FromArgb(140, 140, 140);
+        public static readonly Color RejectionColor = Color.FromArgb(0, 210, 255);
 
         private const int MaxBubblesPerFrame = 1500;
         private const float MarkerOffset = 6f;
         private const float MarkerHeight = 12f;
         private const float MarkerHalfWidth = 7f;
+        private const float RejectionHalfSize = 8f;
 
         private readonly Font bubbleFont = new Font("Segoe UI", 7f, FontStyle.Bold);
         private readonly Font tooltipFont = new Font("Consolas", 8f, FontStyle.Regular);
@@ -203,6 +206,83 @@ namespace HVNAbsorptionDetector.Visualization
                     "Zone " + formatPrice(m.ZoneLowerPrice) + " - " + formatPrice(m.ZoneUpperPrice),
                     string.Format(CultureInfo.InvariantCulture, "Volume {0:N0}  delta {1:+#,0;-#,0;0}", m.TotalVolume, m.Delta),
                     state,
+                };
+                DrawTooltip(g, client, lines, mouse);
+            }
+        }
+
+        /// <summary>
+        /// Rejection markers (cyan): a diamond just outside the zone edge price came from, at the time price left, with an
+        /// arrow pointing the way price was pushed (down for bearish, up for bullish).
+        /// </summary>
+        public void RenderRejectionMarkers(
+            Graphics g,
+            IChartWindow window,
+            IReadOnlyList<RejectionMarker> markers,
+            DateTime fromUtc,
+            DateTime toUtc,
+            Func<double, string> formatPrice,
+            Func<DateTime, string> formatTime,
+            Point mouse)
+        {
+            if (markers.Count == 0)
+                return;
+
+            var conv = window.CoordinatesConverter;
+            Rectangle client = window.ClientRectangle;
+            var previousSmoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RejectionMarker? hovered = null;
+            try
+            {
+                using (var fill = new SolidBrush(Color.FromArgb(235, RejectionColor)))
+                using (var outline = new Pen(Color.FromArgb(255, 20, 30, 40), 1f))
+                using (var arrow = new Pen(Color.FromArgb(235, RejectionColor), 2.5f) { EndCap = LineCap.ArrowAnchor })
+                {
+                    foreach (var m in markers)
+                    {
+                        if (m.ExitTimeUtc < fromUtc || m.EntryTimeUtc > toUtc)
+                            continue;
+
+                        bool bearish = m.Direction == AbsorptionSignalDirection.Bearish;
+                        float x = (float)conv.GetChartX(m.ExitTimeUtc);
+                        float edge = (float)conv.GetChartY(bearish ? m.ZoneLowerPrice : m.ZoneUpperPrice);
+                        float sign = bearish ? 1f : -1f;              // screen y grows downwards
+                        float cy = edge + sign * (RejectionHalfSize + 4);
+                        var diamond = new[]
+                        {
+                            new PointF(x, cy - RejectionHalfSize), new PointF(x + RejectionHalfSize, cy),
+                            new PointF(x, cy + RejectionHalfSize), new PointF(x - RejectionHalfSize, cy),
+                        };
+                        g.FillPolygon(fill, diamond);
+                        g.DrawPolygon(outline, diamond);
+                        g.DrawLine(arrow, x, cy + sign * RejectionHalfSize, x, cy + sign * (RejectionHalfSize + 14));
+
+                        if (x >= client.Left && x <= client.Right && Math.Abs(mouse.X - x) <= RejectionHalfSize + 2
+                            && Math.Abs(mouse.Y - (cy + sign * 6)) <= RejectionHalfSize + 10)
+                            hovered = m;
+                    }
+                }
+            }
+            finally
+            {
+                g.SmoothingMode = previousSmoothing;
+            }
+
+            if (hovered != null)
+            {
+                var m = hovered;
+                var c = CultureInfo.InvariantCulture;
+                bool bearish = m.Direction == AbsorptionSignalDirection.Bearish;
+                var lines = new List<string>
+                {
+                    bearish ? "BEARISH rejection (buyers pushed back out below)" : "BULLISH rejection (sellers pushed back out above)",
+                    "Entered " + formatPrice(m.EntryPrice) + " at " + formatTime(m.EntryTimeUtc),
+                    string.Format(c, "Left {0} at {1} ({2:0.0} s in zone)", formatPrice(m.ExitPrice), formatTime(m.ExitTimeUtc), (m.ExitTimeUtc - m.EntryTimeUtc).TotalSeconds),
+                    string.Format(c, "Deepest {0} ({1} tick(s) into the zone)", formatPrice(m.ExtremePrice), m.PenetrationTicks),
+                    "Zone " + formatPrice(m.ZoneLowerPrice) + " - " + formatPrice(m.ZoneUpperPrice),
+                    string.Format(c, "Buy {0:N0}  sell {1:N0}  delta {2:+#,0;-#,0;0}", m.BuyVolume, m.SellVolume, m.Delta),
+                    string.Format(c, "Aggressive {0} into zone {1:N0}", bearish ? "buying" : "selling", m.AggressiveVolumeIntoZone),
                 };
                 DrawTooltip(g, client, lines, mouse);
             }

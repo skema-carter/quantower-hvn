@@ -40,6 +40,8 @@ namespace HVNAbsorptionDetector.Absorption
         public long BeginInteractionFailures { get; init; }
         public long BullishCandidates { get; init; }
         public long BearishCandidates { get; init; }
+        public long BullishRejections { get; init; }
+        public long BearishRejections { get; init; }
         public long Confirmations { get; init; }
         public long Invalidations { get; init; }
         public long Expirations { get; init; }
@@ -103,6 +105,10 @@ namespace HVNAbsorptionDetector.Absorption
             public AbsorptionCheck LastCheck = AbsorptionCheck.NoTrades;
             public AbsorptionMetrics? LastMetrics;
             public bool? ExitedTowardApproach;
+            public RejectionCheck? RejectionCheck;
+            public string? RejectionSignalId;
+            public long EntryTick;
+            public double EntryPrice;
             public AbsorptionCandidate? Candidate;
         }
 
@@ -124,7 +130,7 @@ namespace HVNAbsorptionDetector.Absorption
         private long lastTick;
         private long lastSequence;
 
-        private long eventSequence, interactionSequence, candidateSequence, confirmationSequence;
+        private long eventSequence, interactionSequence, candidateSequence, confirmationSequence, rejectionSequence, bullishRejections, bearishRejections;
         private long tradesProcessed, replayed, invalidInputs, stale, gaps, dataFailures, started, skippedCapacity, beginFailures;
         private long bullish, bearish, confirmations, invalidations, expirations, truncations, droppedEvents;
 
@@ -167,6 +173,8 @@ namespace HVNAbsorptionDetector.Absorption
             BeginInteractionFailures = beginFailures,
             BullishCandidates = bullish,
             BearishCandidates = bearish,
+            BullishRejections = bullishRejections,
+            BearishRejections = bearishRejections,
             Confirmations = confirmations,
             Invalidations = invalidations,
             Expirations = expirations,
@@ -485,6 +493,8 @@ namespace HVNAbsorptionDetector.Absorption
             var observation = new AbsorptionObservation(now, zone.LowerTick - Settings.ExitDistanceTicks, zone.UpperTick + Settings.ExitDistanceTicks, Settings.MaxObservationTrades);
             string id = "INT-" + (++interactionSequence).ToString("D6", CultureInfo.InvariantCulture);
             var it = new Interaction(id, w, zone, w.Approach, now, baseline, observation);
+            it.EntryTick = trade.TickIndex;
+            it.EntryPrice = trade.Price;
             w.Active = it;
             open.Add(it);
             started++;
@@ -514,6 +524,8 @@ namespace HVNAbsorptionDetector.Absorption
             {
                 bool exitedBelow = tick < z.LowerTick - Settings.ExitDistanceTicks;
                 it.ExitedTowardApproach = exitedBelow == (it.Approach == ApproachDirection.FromBelow);
+                if (it.ExitedTowardApproach == true && Settings.RejectionEnabled)
+                    EvaluateRejection(it, in trade, now);
                 EndInteraction(it, AbsorptionInteractionState.Ended, AbsorptionCloseReason.ExitedZone,
                     string.Format(CultureInfo.InvariantCulture, "price left the zone without absorption (last check: {0})", it.LastCheck), now);
                 return;
@@ -530,6 +542,66 @@ namespace HVNAbsorptionDetector.Absorption
             it.LastCheck = Detector.Evaluate(in metrics, out var direction);
             if (it.LastCheck == AbsorptionCheck.Passed)
                 EmitCandidate(it, in trade, in metrics, direction, now);
+        }
+
+        /// <summary>
+        /// The revisit is leaving on the side it came from (the exiting trade is <paramref name="trade"/>). Measures the
+        /// interaction's own trades up to, but not including, the exiting trade, and emits a <see cref="RejectionSignal"/>
+        /// when the rejection rules pass. Uses nothing after <paramref name="now"/>.
+        /// </summary>
+        private void EvaluateRejection(Interaction it, in TradePrint trade, DateTime now)
+        {
+            var obs = it.Observation!;
+            obs.ExpireThrough(now.Ticks - Settings.ObservationWindow.Ticks);
+            var m = Detector.Measure(obs, now, it.Baseline);
+            it.LastMetrics = m;
+            it.RejectionCheck = Detector.EvaluateRejection(in m, it.Approach);
+            if (it.RejectionCheck != RejectionCheck.Passed)
+                return;
+
+            var z = it.Zone;
+            var f = m.Flow;
+            bool fromBelow = it.Approach == ApproachDirection.FromBelow;
+            var direction = fromBelow ? AbsorptionSignalDirection.Bearish : AbsorptionSignalDirection.Bullish;
+            long extremeTick = fromBelow ? Math.Max(obs.HighTick, it.EntryTick) : Math.Min(obs.LowTick, it.EntryTick);
+            long penetration = Math.Max(0, fromBelow ? extremeTick - z.LowerTick : z.UpperTick - extremeTick);
+            double intoZone = fromBelow ? f.BuyVolume : f.SellVolume;
+            string id = "ABS-R-" + (++rejectionSequence).ToString("D6", CultureInfo.InvariantCulture);
+            it.RejectionSignalId = id;
+            if (fromBelow) bearishRejections++; else bullishRejections++;
+
+            Emit(new RejectionSignal
+            {
+                TimestampUtc = now,
+                InteractionId = it.Id,
+                ZoneId = z.Id,
+                InstrumentId = InstrumentId,
+                SignalId = id,
+                Direction = direction,
+                Approach = it.Approach,
+                EntryTimeUtc = it.StartUtc,
+                EntryPrice = it.EntryPrice,
+                ExitPrice = trade.Price,
+                ExtremePrice = normalizer.ToPrice(extremeTick),
+                PenetrationTicks = penetration,
+                ZoneLowerPrice = z.LowerPrice,
+                ZoneUpperPrice = z.UpperPrice,
+                ZoneLowerTick = z.LowerTick,
+                ZoneUpperTick = z.UpperTick,
+                TimeInZone = m.TimeAtZone,
+                BuyVolume = f.BuyVolume,
+                SellVolume = f.SellVolume,
+                UnknownVolume = f.UnknownVolume,
+                TotalVolume = f.TotalVolume,
+                Delta = f.Delta,
+                AggressiveVolumeIntoZone = intoZone,
+                AggressorCoverage = f.AggressorCoverage,
+                RelativeVolume = m.RelativeVolume,
+                Reason = string.Format(CultureInfo.InvariantCulture,
+                    "{0} rejection: entered from {1}, aggressive {2} {3:0.##} into the zone, {4} tick(s) in, left after {5:0.0} s at {6}",
+                    fromBelow ? "Bearish" : "Bullish", fromBelow ? "below" : "above", fromBelow ? "buying" : "selling", intoZone,
+                    penetration, m.TimeAtZone.TotalSeconds, trade.Price.ToString(CultureInfo.InvariantCulture)),
+            });
         }
 
         private void EmitCandidate(Interaction it, in TradePrint trade, in AbsorptionMetrics m, AbsorptionSignalDirection direction, DateTime now)
@@ -702,6 +774,8 @@ namespace HVNAbsorptionDetector.Absorption
                 LastCheck = it.LastCheck,
                 LastMetrics = it.LastMetrics,
                 ExitedTowardApproach = it.ExitedTowardApproach,
+                RejectionCheck = it.RejectionCheck,
+                RejectionSignalId = it.RejectionSignalId,
             });
 
             // The zone may be revisited again: re-arm only from a proper approach outside it.

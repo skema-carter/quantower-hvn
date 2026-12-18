@@ -161,6 +161,9 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Absorption: show markers on chart", 73)]
         public bool ShowAbsorptionMarkers { get; set; } = true;
 
+        [InputParameter("Rejection signals: enabled", 74)]
+        public bool RejectionSignalsEnabled { get; set; } = true;
+
         // ------------------------------------------------------------------ Large-trade bubbles
         [InputParameter("Large trades: show bubbles", 80)]
         public bool ShowLargeTrades { get; set; } = true;
@@ -207,6 +210,9 @@ namespace HVNAbsorptionDetector.Indicators
         private readonly Dictionary<AbsorptionCheck, long> absorptionNoSignalByCheck = new Dictionary<AbsorptionCheck, long>();
         private string? absorptionLastRevisit, absorptionLastRevisitId;
         private volatile string? absorptionRevisitStatus;
+        private long absorptionRejectedNoSignal, absorptionWentThrough;
+        private readonly Dictionary<RejectionCheck, long> rejectionBlockers = new Dictionary<RejectionCheck, long>();
+        private volatile RejectionMarker[] rejectionMarkerSnapshot = Array.Empty<RejectionMarker>();
         private AbsorptionMarkerStore? absorptionMarkers;
         private volatile AbsorptionMarker[] absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
 
@@ -292,6 +298,9 @@ namespace HVNAbsorptionDetector.Indicators
                 absorptionNoSignalByCheck.Clear();
                 absorptionLastRevisit = absorptionLastRevisitId = null;
                 absorptionRevisitStatus = null;
+                absorptionRejectedNoSignal = absorptionWentThrough = 0;
+                rejectionBlockers.Clear();
+                rejectionMarkerSnapshot = Array.Empty<RejectionMarker>();
                 absorptionMarkers = null;
                 absorptionMarkerSnapshot = Array.Empty<AbsorptionMarker>();
                 largeTrades = null;
@@ -333,7 +342,11 @@ namespace HVNAbsorptionDetector.Indicators
                         if (AbsorptionEnabled)
                         {
                             var root = AbsorptionPreset == "AUTO" ? symbol.Root : AbsorptionPreset;
-                            var absorptionSettings = AbsorptionDetectorSettings.ForInstrument(root) with { CompletedBarConfirmation = AbsorptionBarConfirmation };
+                            var absorptionSettings = AbsorptionDetectorSettings.ForInstrument(root) with
+                            {
+                                CompletedBarConfirmation = AbsorptionBarConfirmation,
+                                RejectionEnabled = RejectionSignalsEnabled,
+                            };
                             absorption = new AbsorptionEngine(absorptionSettings, pipeline.Tracker, tradeProcessor, normalizer, symbol.Name ?? symbol.Id ?? string.Empty);
                             absorptionMarkers = new AbsorptionMarkerStore();
                             absorptionStatus = string.Format(CultureInfo.InvariantCulture, "Absorption ({0}): waiting for live trades", absorption.Settings.Instrument);
@@ -623,19 +636,46 @@ namespace HVNAbsorptionDetector.Indicators
                             started.ZoneId, FormatPrice(started.EntryPrice),
                             started.Approach == ApproachDirection.FromBelow ? "below" : "above", started.TimestampUtc);
                         break;
+                    case RejectionSignal rej:
+                        absorptionLastSignal = string.Format(c, "{0} rejection {1} @ {2:HH:mm:ss} UTC",
+                            rej.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(rej.ExitPrice), rej.TimestampUtc);
+                        break;
                     case InteractionEndedEvent ended when ended.FinalState == AbsorptionInteractionState.Ended:
-                        // A revisit that ended without a candidate: record why, so a quiet status line can be read.
-                        int r = (int)ended.Reason;
-                        if (r >= 0 && r < absorptionNoSignalByReason.Length)
-                            absorptionNoSignalByReason[r]++;
-                        absorptionNoSignalByCheck.TryGetValue(ended.LastCheck, out long n);
-                        absorptionNoSignalByCheck[ended.LastCheck] = n + 1;
+                    {
+                        // A revisit that ended without an absorption candidate: record why, so a quiet status line can be read.
+                        bool rejectionSignal = ended.RejectionSignalId != null;
+                        bool exited = ended.Reason == AbsorptionCloseReason.ExitedZone && ended.ExitedTowardApproach.HasValue;
+                        if (!rejectionSignal)
+                        {
+                            if (exited && ended.ExitedTowardApproach == true) absorptionRejectedNoSignal++;
+                            else if (exited) absorptionWentThrough++;
+                            int r = (int)ended.Reason;
+                            if (r >= 0 && r < absorptionNoSignalByReason.Length)
+                                absorptionNoSignalByReason[r]++;
+                            absorptionNoSignalByCheck.TryGetValue(ended.LastCheck, out long n);
+                            absorptionNoSignalByCheck[ended.LastCheck] = n + 1;
+                            if (ended.RejectionCheck is RejectionCheck rc && rc != RejectionCheck.Passed)
+                            {
+                                rejectionBlockers.TryGetValue(rc, out long k);
+                                rejectionBlockers[rc] = k + 1;
+                            }
+                        }
+
                         if (ended.InteractionId == absorptionLastRevisitId && absorptionLastRevisit != null)
                         {
-                            string how = ended.Reason == AbsorptionCloseReason.ExitedZone && ended.ExitedTowardApproach.HasValue
-                                ? (ended.ExitedTowardApproach.Value ? "rejected (left on the side it came from)" : "went through the zone")
-                                : CloseReasonText(ended.Reason);
-                            absorptionLastRevisit += string.Format(c, " -> {0}, blocked by: {1}", how, CheckText(ended.LastCheck));
+                            string how;
+                            if (!exited)
+                                how = CloseReasonText(ended.Reason);
+                            else if (ended.ExitedTowardApproach == false)
+                                how = "went through the zone";
+                            else if (rejectionSignal)
+                                how = "REJECTION signal";
+                            else if (ended.RejectionCheck is RejectionCheck why)
+                                how = "rejected, but not a rejection signal (" + RejectionText(why) + ")";
+                            else
+                                how = "rejected (rejection signals off)";
+                            absorptionLastRevisit += " -> " + how
+                                + (rejectionSignal ? string.Empty : ", absorption blocked by: " + CheckText(ended.LastCheck));
                             if (ended.LastMetrics is AbsorptionMetrics m)
                             {
                                 var f = m.Flow;
@@ -647,30 +687,51 @@ namespace HVNAbsorptionDetector.Indicators
                             }
                         }
                         break;
+                    }
                 }
             }
 
             if (markersChanged && absorptionMarkers != null)
+            {
                 absorptionMarkerSnapshot = absorptionMarkers.Snapshot();
+                rejectionMarkerSnapshot = absorptionMarkers.RejectionSnapshot();
+            }
 
             var s = engine.Statistics;
             absorptionStatus = string.Format(c,
-                "Absorption ({0}): {1} open | candidates {2} bull / {3} bear | confirmed {4} / {5} | expired {6}, invalidated {7}{8}",
+                "Absorption ({0}): {1} open | candidates {2} bull / {3} bear | confirmed {4} / {5} | expired {6}, invalidated {7} | rejections {8} bull / {9} bear{10}",
                 engine.Settings.Instrument, s.OpenInteractions, s.BullishCandidates, s.BearishCandidates,
                 absorptionBullConfirmed, absorptionBearConfirmed, s.Expirations, s.Invalidations,
+                s.BullishRejections, s.BearishRejections,
                 absorptionLastSignal != null ? " | last: " + absorptionLastSignal : string.Empty);
 
             var blockers = absorptionNoSignalByCheck.Where(kv => kv.Value > 0).OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
                 .Select(kv => string.Format(c, "{0} {1}", CheckText(kv.Key), kv.Value)).ToList();
+            var rejectionWhy = rejectionBlockers.Where(kv => kv.Value > 0).OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
+                .Select(kv => string.Format(c, "{0} {1}", RejectionText(kv.Key), kv.Value)).ToList();
             absorptionRevisitStatus = string.Format(c,
-                "Revisits: {0} | no signal: left zone {1}, timed out {2}, zone retired {3}, data {4}{5}",
-                absorptionRevisits,
-                absorptionNoSignalByReason[(int)AbsorptionCloseReason.ExitedZone],
+                "Revisits: {0} | no signal: rejected {1}, went through {2}, timed out {3}, zone retired {4}, data {5}{6}{7}",
+                absorptionRevisits, absorptionRejectedNoSignal, absorptionWentThrough,
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.InteractionTimeout],
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.ZoneRetired],
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.DataQuality],
-                blockers.Count > 0 ? " | blocked by: " + string.Join(", ", blockers) : string.Empty)
+                blockers.Count > 0 ? " | absorption blocked by: " + string.Join(", ", blockers) : string.Empty,
+                rejectionWhy.Count > 0 ? " | rejection blocked by: " + string.Join(", ", rejectionWhy) : string.Empty)
                 + (absorptionLastRevisit != null ? "\nLast revisit: " + absorptionLastRevisit : string.Empty);
+        }
+
+        /// <summary>Short text for the first rejection rule that failed.</summary>
+        private static string RejectionText(RejectionCheck check)
+        {
+            switch (check)
+            {
+                case RejectionCheck.Passed: return "passed";
+                case RejectionCheck.TooLongInZone: return "too long in zone";
+                case RejectionCheck.InsufficientVolume: return "low volume";
+                case RejectionCheck.InsufficientCoverage: return "low bid/ask coverage";
+                case RejectionCheck.InsufficientAggressiveVolume: return "little aggression into zone";
+                default: return check.ToString();
+            }
         }
 
         private static string CloseReasonText(AbsorptionCloseReason reason)
@@ -998,7 +1059,10 @@ namespace HVNAbsorptionDetector.Indicators
                 if (ShowLargeTrades)
                     orderFlowRenderer.RenderLargeTrades(graphics, window, largeTradeSnapshot, LargeTradeMinSize, LargeTradeBubbleScale, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
                 if (ShowAbsorptionMarkers)
+                {
                     orderFlowRenderer.RenderAbsorptionMarkers(graphics, window, absorptionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+                    orderFlowRenderer.RenderRejectionMarkers(graphics, window, rejectionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+                }
 
                 if (ShowStatus)
                 {

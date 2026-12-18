@@ -89,6 +89,16 @@ namespace HVNAbsorptionDetector.Absorption
         ExcessivePriceProgress = 9,
     }
 
+    /// <summary>Why a rejection (revisit that left on the side it came from) did or did not qualify (first failing rule).</summary>
+    public enum RejectionCheck
+    {
+        Passed = 0,
+        TooLongInZone = 1,
+        InsufficientVolume = 2,
+        InsufficientCoverage = 3,
+        InsufficientAggressiveVolume = 4,
+    }
+
     /// <summary>Base of every engine output. Immutable; <see cref="EventSequence"/> is the emission order (1, 2, 3, ...).</summary>
     public abstract record AbsorptionEvent
     {
@@ -138,6 +148,12 @@ namespace HVNAbsorptionDetector.Absorption
         /// zone), false when it went through to the other side. Null for every other reason.
         /// </summary>
         public bool? ExitedTowardApproach { get; init; }
+
+        /// <summary>Result of the rejection rules; null when they were not evaluated (not a rejection exit, or disabled).</summary>
+        public RejectionCheck? RejectionCheck { get; init; }
+
+        /// <summary>Id of the <see cref="RejectionSignal"/> this interaction produced, if any.</summary>
+        public string? RejectionSignalId { get; init; }
     }
 
     /// <summary>
@@ -225,5 +241,52 @@ namespace HVNAbsorptionDetector.Absorption
         public AbsorptionCloseReason Reason { get; init; }
         public long PriceTick { get; init; }
         public string Detail { get; init; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Rejection: price revisited an established HVN, met aggressive volume pushing into it, and left again on the side it
+    /// came from (beyond the exit distance) before any absorption candidate. Decided on the exiting trade from trades up to
+    /// it only. A separate signal from absorption; it has no confirmation stage (the exit is the price reaction).
+    /// </summary>
+    public sealed record RejectionSignal : AbsorptionEvent
+    {
+        public string SignalId { get; init; } = string.Empty;
+
+        /// <summary>Bearish when a revisit from below was pushed back down; bullish when one from above was pushed back up.</summary>
+        public AbsorptionSignalDirection Direction { get; init; }
+
+        public ApproachDirection Approach { get; init; }
+        public DateTime EntryTimeUtc { get; init; }
+        public double EntryPrice { get; init; }
+
+        /// <summary>Price of the trade that left the zone (the signal's trade).</summary>
+        public double ExitPrice { get; init; }
+
+        /// <summary>Furthest price reached into (or through) the zone from the approach side.</summary>
+        public double ExtremePrice { get; init; }
+
+        /// <summary>Ticks from the approach-side zone edge to <see cref="ExtremePrice"/> (0 = touched the edge).</summary>
+        public long PenetrationTicks { get; init; }
+
+        public double ZoneLowerPrice { get; init; }
+        public double ZoneUpperPrice { get; init; }
+        public long ZoneLowerTick { get; init; }
+        public long ZoneUpperTick { get; init; }
+        public TimeSpan TimeInZone { get; init; }
+        public double BuyVolume { get; init; }
+        public double SellVolume { get; init; }
+        public double UnknownVolume { get; init; }
+        public double TotalVolume { get; init; }
+        public double Delta { get; init; }
+
+        /// <summary>Aggressive volume pushing into the zone: buy volume from below, sell volume from above.</summary>
+        public double AggressiveVolumeIntoZone { get; init; }
+
+        public double AggressorCoverage { get; init; }
+
+        /// <summary>Informational: volume rate against the baseline (NaN while the baseline is warming up). Not a rule.</summary>
+        public double RelativeVolume { get; init; }
+
+        public string Reason { get; init; } = string.Empty;
     }
 }

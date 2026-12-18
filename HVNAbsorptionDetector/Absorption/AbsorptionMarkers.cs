@@ -31,6 +31,25 @@ namespace HVNAbsorptionDetector.Absorption
         public double? ConfirmationPrice { get; init; }
     }
 
+    /// <summary>What the chart shows for one rejection signal (immutable; a rejection never changes after it is emitted).</summary>
+    public sealed record RejectionMarker
+    {
+        public string SignalId { get; init; } = string.Empty;
+        public AbsorptionSignalDirection Direction { get; init; }
+        public DateTime EntryTimeUtc { get; init; }
+        public DateTime ExitTimeUtc { get; init; }
+        public double EntryPrice { get; init; }
+        public double ExitPrice { get; init; }
+        public double ExtremePrice { get; init; }
+        public long PenetrationTicks { get; init; }
+        public double ZoneLowerPrice { get; init; }
+        public double ZoneUpperPrice { get; init; }
+        public double BuyVolume { get; init; }
+        public double SellVolume { get; init; }
+        public double Delta { get; init; }
+        public double AggressiveVolumeIntoZone { get; init; }
+    }
+
     /// <summary>
     /// Keeps the chart markers of recent absorption candidates up to date from the engine's events. Pure and
     /// single-threaded; bounded to <c>maxMarkers</c> (oldest dropped).
@@ -38,6 +57,7 @@ namespace HVNAbsorptionDetector.Absorption
     public sealed class AbsorptionMarkerStore
     {
         private readonly List<AbsorptionMarker> markers = new List<AbsorptionMarker>();
+        private readonly List<RejectionMarker> rejections = new List<RejectionMarker>();
         private readonly int maxMarkers;
 
         public AbsorptionMarkerStore(int maxMarkers = 500)
@@ -46,6 +66,8 @@ namespace HVNAbsorptionDetector.Absorption
         }
 
         public int Count => markers.Count;
+
+        public int RejectionCount => rejections.Count;
 
         /// <summary>Applies one engine event. Returns true when the markers changed.</summary>
         public bool Apply(AbsorptionEvent e)
@@ -83,12 +105,36 @@ namespace HVNAbsorptionDetector.Absorption
                         : AbsorptionMarkerState.Invalidated;
                     return Resolve(closed.CandidateSignalId, m => m with { State = state, ResolvedTimeUtc = closed.TimestampUtc });
 
+                case RejectionSignal r:
+                    if (rejections.Count >= maxMarkers)
+                        rejections.RemoveAt(0);
+                    rejections.Add(new RejectionMarker
+                    {
+                        SignalId = r.SignalId,
+                        Direction = r.Direction,
+                        EntryTimeUtc = r.EntryTimeUtc,
+                        ExitTimeUtc = r.TimestampUtc,
+                        EntryPrice = r.EntryPrice,
+                        ExitPrice = r.ExitPrice,
+                        ExtremePrice = r.ExtremePrice,
+                        PenetrationTicks = r.PenetrationTicks,
+                        ZoneLowerPrice = r.ZoneLowerPrice,
+                        ZoneUpperPrice = r.ZoneUpperPrice,
+                        BuyVolume = r.BuyVolume,
+                        SellVolume = r.SellVolume,
+                        Delta = r.Delta,
+                        AggressiveVolumeIntoZone = r.AggressiveVolumeIntoZone,
+                    });
+                    return true;
+
                 default:
                     return false;
             }
         }
 
         public AbsorptionMarker[] Snapshot() => markers.ToArray();
+
+        public RejectionMarker[] RejectionSnapshot() => rejections.ToArray();
 
         private bool Resolve(string candidateId, Func<AbsorptionMarker, AbsorptionMarker> update)
         {

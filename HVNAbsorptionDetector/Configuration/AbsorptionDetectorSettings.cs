@@ -35,7 +35,7 @@ namespace HVNAbsorptionDetector.Configuration
         public TimeSpan ObservationWindow { get; init; } = TimeSpan.FromSeconds(30);
 
         /// <summary>Minimum time at the zone (since the revisit began) before a candidate can be emitted.</summary>
-        public TimeSpan MinObservationDuration { get; init; } = TimeSpan.FromSeconds(5);
+        public TimeSpan MinObservationDuration { get; init; } = TimeSpan.FromSeconds(3);
 
         /// <summary>Hard cap on trades held in one observation window (memory bound); the oldest are dropped early and counted.</summary>
         public int MaxObservationTrades { get; init; } = 200_000;
@@ -89,6 +89,22 @@ namespace HVNAbsorptionDetector.Configuration
         /// <summary>A candidate is invalidated when price trades this many ticks beyond the opposite zone boundary.</summary>
         public int MaxOppositeMoveTicks { get; init; } = 4;
 
+        // ------------------------------------------------------------------ Rejection (separate signal)
+        /// <summary>
+        /// Emit a rejection signal when a revisit leaves the zone on the side it came from (beyond the exit distance) before
+        /// any absorption candidate, and the rules below pass.
+        /// </summary>
+        public bool RejectionEnabled { get; init; } = true;
+
+        /// <summary>Longest time in the zone that still counts as a rejection. Clamped to at most <see cref="ObservationWindow"/>.</summary>
+        public TimeSpan RejectionMaxTimeInZone { get; init; } = TimeSpan.FromSeconds(30);
+
+        /// <summary>Minimum total volume traded while price was in the zone.</summary>
+        public double RejectionMinVolume { get; init; } = 100;
+
+        /// <summary>Minimum aggressive volume pushing into the zone: buying for a revisit from below, selling from above.</summary>
+        public double RejectionMinAggressiveVolume { get; init; } = 60;
+
         /// <summary>Events kept for consumers that have not drained them (oldest dropped and counted beyond this).</summary>
         public int MaxPendingEvents { get; init; } = 10_000;
 
@@ -104,6 +120,8 @@ namespace HVNAbsorptionDetector.Configuration
             ExitDistanceTicks = 4,
             MinObservationVolume = 80,
             MinAggressiveVolume = 50,
+            RejectionMinVolume = 40,
+            RejectionMinAggressiveVolume = 25,
             MinBaselineVolumePerSecond = 2,
             MaxPriceProgressTicks = 4,
             ConfirmationDistanceTicks = 8,
@@ -117,6 +135,8 @@ namespace HVNAbsorptionDetector.Configuration
             ExitDistanceTicks = 3,
             MinObservationVolume = 50,
             MinAggressiveVolume = 30,
+            RejectionMinVolume = 25,
+            RejectionMinAggressiveVolume = 15,
             MinBaselineVolumePerSecond = 1,
             MaxPriceProgressTicks = 3,
             ConfirmationDistanceTicks = 6,
@@ -165,6 +185,10 @@ namespace HVNAbsorptionDetector.Configuration
                 MaxCandidateLifetime = Positive(MaxCandidateLifetime, TimeSpan.FromSeconds(120)),
                 MaxOppositeMoveTicks = Clamp(MaxOppositeMoveTicks, 0, 10_000),
                 MaxPendingEvents = Clamp(MaxPendingEvents, 16, 1_000_000),
+                RejectionEnabled = RejectionEnabled,
+                RejectionMaxTimeInZone = Positive(RejectionMaxTimeInZone, TimeSpan.FromSeconds(30)) > window ? window : Positive(RejectionMaxTimeInZone, TimeSpan.FromSeconds(30)),
+                RejectionMinVolume = NonNegative(RejectionMinVolume),
+                RejectionMinAggressiveVolume = NonNegative(RejectionMinAggressiveVolume),
             };
         }
 

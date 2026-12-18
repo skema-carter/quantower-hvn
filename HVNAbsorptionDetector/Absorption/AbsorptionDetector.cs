@@ -151,6 +151,27 @@ namespace HVNAbsorptionDetector.Absorption
             return AbsorptionCheck.Passed;
         }
 
+        /// <summary>
+        /// Rejection rules, for a revisit that left the zone on the side it came from. Checked in order: time in the zone
+        /// ≤ RejectionMaxTimeInZone; total volume ≥ RejectionMinVolume; aggressor coverage ≥ MinAggressorCoverage; aggressive
+        /// volume into the zone (buying from below, selling from above) ≥ RejectionMinAggressiveVolume.
+        /// </summary>
+        public RejectionCheck EvaluateRejection(in AbsorptionMetrics m, ApproachDirection approach)
+        {
+            var s = Settings;
+            var f = m.Flow;
+            if (m.TimeAtZone > s.RejectionMaxTimeInZone)
+                return RejectionCheck.TooLongInZone;
+            if (f.TradeCount == 0 || f.TotalVolume < s.RejectionMinVolume)
+                return RejectionCheck.InsufficientVolume;
+            if (f.AggressorCoverage < s.MinAggressorCoverage)
+                return RejectionCheck.InsufficientCoverage;
+            double intoZone = approach == ApproachDirection.FromBelow ? f.BuyVolume : f.SellVolume;
+            if (intoZone < s.RejectionMinAggressiveVolume)
+                return RejectionCheck.InsufficientAggressiveVolume;
+            return RejectionCheck.Passed;
+        }
+
         /// <summary>Human-readable explanation of a passed evaluation (stored in the candidate's Reason).</summary>
         public string DescribePass(in AbsorptionMetrics m, AbsorptionSignalDirection direction)
         {
