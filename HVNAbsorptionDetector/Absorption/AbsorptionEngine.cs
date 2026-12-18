@@ -101,6 +101,8 @@ namespace HVNAbsorptionDetector.Absorption
             public AbsorptionObservation? Observation;
             public AbsorptionInteractionState State = AbsorptionInteractionState.Monitoring;
             public AbsorptionCheck LastCheck = AbsorptionCheck.NoTrades;
+            public AbsorptionMetrics? LastMetrics;
+            public bool? ExitedTowardApproach;
             public AbsorptionCandidate? Candidate;
         }
 
@@ -510,6 +512,8 @@ namespace HVNAbsorptionDetector.Absorption
             var z = it.Zone;
             if (tick > z.UpperTick + Settings.ExitDistanceTicks || tick < z.LowerTick - Settings.ExitDistanceTicks)
             {
+                bool exitedBelow = tick < z.LowerTick - Settings.ExitDistanceTicks;
+                it.ExitedTowardApproach = exitedBelow == (it.Approach == ApproachDirection.FromBelow);
                 EndInteraction(it, AbsorptionInteractionState.Ended, AbsorptionCloseReason.ExitedZone,
                     string.Format(CultureInfo.InvariantCulture, "price left the zone without absorption (last check: {0})", it.LastCheck), now);
                 return;
@@ -522,6 +526,7 @@ namespace HVNAbsorptionDetector.Absorption
             truncations += obs.TruncatedTrades - truncatedBefore;
 
             var metrics = Detector.Measure(obs, now, it.Baseline);
+            it.LastMetrics = metrics;
             it.LastCheck = Detector.Evaluate(in metrics, out var direction);
             if (it.LastCheck == AbsorptionCheck.Passed)
                 EmitCandidate(it, in trade, in metrics, direction, now);
@@ -695,6 +700,8 @@ namespace HVNAbsorptionDetector.Absorption
                 Reason = reason,
                 Detail = detail,
                 LastCheck = it.LastCheck,
+                LastMetrics = it.LastMetrics,
+                ExitedTowardApproach = it.ExitedTowardApproach,
             });
 
             // The zone may be revisited again: re-arm only from a proper approach outside it.

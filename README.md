@@ -66,7 +66,7 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Retirement bars | 3 | Number of consecutive snapshots a zone can be missing before it is retired. |
 | Keep zone while relative volume >= (hysteresis) | 1.2 | An **established** zone that no longer passes the relative-volume threshold above stays active while its node still reaches this value (§16.5). Set it equal to the relative volume threshold to turn this off. It is clamped to at most that threshold. |
 | Keep zone while prominence >= (hysteresis) | 0.15 | The same for prominence. Clamped to at most the minimum prominence. |
-| Maximum displayed zones | 12 | Cap on drawn zones. Active zones come first, then the strongest, then the most recently retired. |
+| Maximum displayed zones | 12 | Cap on drawn zones. Only zones inside the visible price and time range count. Among those, active zones come first, then the strongest, then the most recently retired. |
 | Show candidate zones | off | Also draw unconfirmed zones (dashed, faint). |
 | Show retired zones | on | Draw zones that are no longer active (dotted, faded), from where their volume began to retirement. |
 | Show zone labels | on | Label at the right end: `S/R peak RV x P y`. |
@@ -641,8 +641,9 @@ Confirmed, Invalidated, Expired and Ended are terminal states. The zone is relea
 - One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | last: …`.
 - Two diagnostic lines below it show what the engine did with each revisit:
   - `Revisits: n | no signal: left zone a, timed out b, zone retired c, data d | blocked by: <rule> k, …`. *Revisits* counts every time price came back into an established zone from outside. *Blocked by* counts, for revisits that ended without a candidate, the first detector rule that failed (for example *price moved through*, *low relative volume*, *no buy/sell imbalance*).
-  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> left the zone (price moved through)`. Hover a zone to match its id.
-  - These come from `InteractionEndedEvent.LastCheck`, the detector's last verdict for that interaction.
+  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> rejected (left on the side it came from), blocked by: too short`. It says *went through the zone* when price left on the far side. Hover a zone to match its id.
+  - `Saw: 2.3 s in zone | vol 140 (buy 95 / sell 45, delta +50) | rel. volume 1.4x | moved up 1 / down 3 ticks`: what the detector measured at its last evaluation of that revisit, over the last 30 s at most.
+  - These come from `InteractionEndedEvent.LastCheck`, `LastMetrics` and `ExitedTowardApproach`.
 - No alerts, sounds, log messages per signal, or orders. Chart markers for candidates and confirmations were added afterwards (§16.2).
 
 ### 15.10 No look-ahead and determinism

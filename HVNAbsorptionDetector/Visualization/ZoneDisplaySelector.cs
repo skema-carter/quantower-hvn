@@ -15,7 +15,9 @@ namespace HVNAbsorptionDetector.Visualization
         /// <summary>
         /// Filters zones to those visible in [visibleFromUtc, visibleToUtc] and caps them at
         /// <paramref name="maxZones"/>. Priority: active over retired, established over candidate,
-        /// higher Strength, more recently retired, then Id.
+        /// higher Strength, more recently retired, then Id. Zones entirely outside
+        /// [<paramref name="visibleLowPrice"/>, <paramref name="visibleHighPrice"/>] are dropped first, so zones that
+        /// are off screen never use up the cap and hide a zone price is trading in.
         /// </summary>
         public static IReadOnlyList<HVNZone> Select(
             IEnumerable<HVNZone> zones,
@@ -23,8 +25,19 @@ namespace HVNAbsorptionDetector.Visualization
             bool showCandidates,
             bool showRetired,
             DateTime visibleFromUtc,
-            DateTime visibleToUtc)
+            DateTime visibleToUtc,
+            double visibleLowPrice = double.NegativeInfinity,
+            double visibleHighPrice = double.PositiveInfinity)
         {
+            if (double.IsNaN(visibleLowPrice)) visibleLowPrice = double.NegativeInfinity;
+            if (double.IsNaN(visibleHighPrice)) visibleHighPrice = double.PositiveInfinity;
+            if (visibleHighPrice < visibleLowPrice)
+            {
+                var p = visibleLowPrice;
+                visibleLowPrice = visibleHighPrice;
+                visibleHighPrice = p;
+            }
+
             if (zones == null) throw new ArgumentNullException(nameof(zones));
             if (maxZones <= 0) return Array.Empty<HVNZone>();
 
@@ -39,6 +52,7 @@ namespace HVNAbsorptionDetector.Visualization
                 .Where(z => z.IsEstablished || (showCandidates && z.IsActive))
                 .Where(z => z.IsActive || showRetired)
                 .Where(z => DrawStart(z) <= visibleToUtc && (z.RetiredAt ?? DateTime.MaxValue) >= visibleFromUtc)
+                .Where(z => z.UpperPrice >= visibleLowPrice && z.LowerPrice <= visibleHighPrice)
                 .OrderByDescending(z => z.IsActive)
                 .ThenByDescending(z => z.IsEstablished)
                 .ThenByDescending(z => z.Strength)

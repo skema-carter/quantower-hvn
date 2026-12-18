@@ -631,7 +631,21 @@ namespace HVNAbsorptionDetector.Indicators
                         absorptionNoSignalByCheck.TryGetValue(ended.LastCheck, out long n);
                         absorptionNoSignalByCheck[ended.LastCheck] = n + 1;
                         if (ended.InteractionId == absorptionLastRevisitId && absorptionLastRevisit != null)
-                            absorptionLastRevisit += string.Format(c, " -> {0} ({1})", CloseReasonText(ended.Reason), CheckText(ended.LastCheck));
+                        {
+                            string how = ended.Reason == AbsorptionCloseReason.ExitedZone && ended.ExitedTowardApproach.HasValue
+                                ? (ended.ExitedTowardApproach.Value ? "rejected (left on the side it came from)" : "went through the zone")
+                                : CloseReasonText(ended.Reason);
+                            absorptionLastRevisit += string.Format(c, " -> {0}, blocked by: {1}", how, CheckText(ended.LastCheck));
+                            if (ended.LastMetrics is AbsorptionMetrics m)
+                            {
+                                var f = m.Flow;
+                                absorptionLastRevisit += string.Format(c,
+                                    "\nSaw: {0:0.0} s in zone | vol {1:N0} (buy {2:N0} / sell {3:N0}, delta {4:+#,0;-#,0;0}) | rel. volume {5} | moved up {6} / down {7} ticks",
+                                    m.TimeAtZone.TotalSeconds, f.TotalVolume, f.BuyVolume, f.SellVolume, f.Delta,
+                                    double.IsNaN(m.RelativeVolume) ? "n/a" : m.RelativeVolume.ToString("0.0", c) + "x",
+                                    m.UpwardProgressTicks, m.DownwardProgressTicks);
+                            }
+                        }
                         break;
                 }
             }
@@ -974,7 +988,10 @@ namespace HVNAbsorptionDetector.Indicators
                 DateTime from = conv.GetTime(client.Left);
                 DateTime to = conv.GetTime(client.Right);
 
-                var visible = ZoneDisplaySelector.Select(zonesSnapshot, MaxDisplayedZones, ShowCandidateZones, ShowRetiredZones, from, to);
+                // Price range on screen: zones outside it must not use up the display cap.
+                double priceA = conv.GetPrice(client.Top), priceB = conv.GetPrice(client.Bottom);
+                var visible = ZoneDisplaySelector.Select(zonesSnapshot, MaxDisplayedZones, ShowCandidateZones, ShowRetiredZones, from, to,
+                    Math.Min(priceA, priceB), Math.Max(priceA, priceB));
                 double tickSize = normalizer?.TickSize ?? 0;
                 renderer.RenderZones(graphics, window, visible, tickSize, FormatPrice, FormatTime, args.MousePosition, ShowLabels);
 

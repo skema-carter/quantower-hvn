@@ -109,6 +109,17 @@ namespace HVNAbsorptionDetector.Tests
         }
 
         [Fact]
+        public void ExitThroughTheFarSideIsNotARejection()
+        {
+            var h = Run(BearishScenario(4));                                   // approached from below
+            h.Feed(63, ZoneUpper + 3, 1, AggressorSide.Buy);                   // leaves above, beyond the exit distance
+            var ended = Assert.Single(h.Of<InteractionEndedEvent>());
+            Assert.Equal(AbsorptionCloseReason.ExitedZone, ended.Reason);
+            Assert.Equal(false, ended.ExitedTowardApproach);
+            Assert.NotNull(ended.LastMetrics);
+        }
+
+        [Fact]
         public void ExitEndsTheInteractionAndAFreshRevisitStartsClean()
         {
             var h = Run(BearishScenario(4));                       // 20 contracts, then...
@@ -117,6 +128,11 @@ namespace HVNAbsorptionDetector.Tests
             Assert.Equal(AbsorptionCloseReason.ExitedZone, ended.Reason);
             Assert.NotEqual(AbsorptionCheck.Passed, ended.LastCheck);                    // why no candidate, for the status line
             Assert.Contains("last check: " + ended.LastCheck, ended.Detail);
+            Assert.Equal(true, ended.ExitedTowardApproach);// came from below, left below: a rejection
+            Assert.True(ended.LastMetrics.HasValue);
+            var seen = ended.LastMetrics!.Value;
+            Assert.Equal(20, seen.Flow.TotalVolume);                                      // what the engine measured before the exit
+            Assert.Equal(20, seen.Flow.BuyVolume);
             Assert.Equal(AbsorptionInteractionState.Ended, ended.FinalState);
             Assert.Empty(h.Engine.GetOpenInteractions());
             Assert.False(Assert.Single(h.Tracker.GetActiveZones()).IsLocked);

@@ -90,6 +90,31 @@ namespace HVNAbsorptionDetector.Tests
         }
 
         [Fact]
+        public void ZonesOffScreenInPriceDoNotUseUpTheDisplayCap()
+        {
+            HVNZone Zone(string id, double lower, double upper, double strength) => new HVNZone
+            {
+                Id = id, CreatedAt = T0, EstablishedAt = T0, IsEstablished = true, IsActive = true, Strength = strength,
+                LowerPrice = lower, UpperPrice = upper,
+            };
+            var zones = new[]
+            {
+                Zone("S-1", 7400.00, 7401.00, 9),       // strong, above the screen
+                Zone("S-2", 7350.00, 7351.00, 8),       // strong, below the screen
+                Zone("S-3", 7375.75, 7376.50, 1),       // weak, where price is trading
+                Zone("R-4", 7388.50, 7390.00, 2),       // straddles the top edge: partly visible
+            };
+
+            var shown = ZoneDisplaySelector.Select(zones, 2, false, true, T0, T0.AddHours(1), 7369.00, 7389.00);
+            Assert.Equal(new[] { "R-4", "S-3" }, shown.Select(z => z.Id).ToArray());
+
+            // Without a price range (or with an inverted one) the old behaviour holds: strongest first.
+            Assert.Equal(new[] { "S-1", "S-2" }, ZoneDisplaySelector.Select(zones, 2, false, true, T0, T0.AddHours(1)).Select(z => z.Id).ToArray());
+            Assert.Equal(new[] { "R-4", "S-3" },
+                ZoneDisplaySelector.Select(zones, 2, false, true, T0, T0.AddHours(1), 7389.00, 7369.00).Select(z => z.Id).ToArray());
+        }
+
+        [Fact]
         public void PipelineZonesStartWhereTheirVolumeBeganAndNeverInTheFuture()
         {
             var start = Utc(2026, 12, 9, 21, 0);

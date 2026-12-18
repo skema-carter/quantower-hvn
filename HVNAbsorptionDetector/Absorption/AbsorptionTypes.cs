@@ -129,6 +129,15 @@ namespace HVNAbsorptionDetector.Absorption
         /// without a candidate), or <see cref="AbsorptionCheck.Passed"/> when it produced one.
         /// </summary>
         public AbsorptionCheck LastCheck { get; init; }
+
+        /// <summary>The detector's measurements at that last evaluation; null when no trade was observed.</summary>
+        public AbsorptionMetrics? LastMetrics { get; init; }
+
+        /// <summary>
+        /// For <see cref="AbsorptionCloseReason.ExitedZone"/>: true when price left on the side it came from (rejected by the
+        /// zone), false when it went through to the other side. Null for every other reason.
+        /// </summary>
+        public bool? ExitedTowardApproach { get; init; }
     }
 
     /// <summary>
