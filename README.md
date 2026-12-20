@@ -70,8 +70,8 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Show candidate zones | off | Also draw unconfirmed zones (dashed, faint). |
 | Show retired zones | on | Draw zones that are no longer active (dotted, faded), from where their volume began to retirement. |
 | Show zone labels | on | Label at the right end: `S/R peak RV x P y`. |
-| Show status / data capability | on | Status lines at the top-left: bar count, zone counts, session template, data-capability warnings. |
-| Show live trade / order-flow status | on | Adds the live-trade lines to the status block (§10.7). Only works while *Show status* is on. |
+| Show status | on | Status block at the top-left, on a dark panel so bubbles behind it do not hide it. By default it is one absorption line plus anything that is wrong: live feed not receiving, data warnings, errors (§15.9). |
+| Status: show full diagnostics | off | Shows every status line instead: bar and zone counts, session template, data capability, live trade counters and order flow (§10.7), and the absorption revisit diagnostics (§15.9). Use it when calibrating. Only works while *Show status* is on. |
 | Live trades: enabled | on | Subscribe to `Symbol.NewLast` and run the Task 002 trade pipeline. Off = no subscription at all. |
 | Live trade queue capacity | 65 536 | Maximum number of trades waiting between the market-data thread and the indicator update. Trades that arrive when it is full are dropped **and counted** as overflow. |
 | Trade ID duplicate history | 50 000 | Number of recent distinct trade ids remembered for duplicate detection. |
@@ -81,7 +81,7 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Absorption preset | Auto | Thresholds per instrument (§15.6). Auto picks by symbol root: ES/MES, NQ/MNQ, GC/MGC; anything else gets the ES values. |
 | Absorption: confirm on completed-bar close | off | Off: a candidate is confirmed by a **trade** at the confirmation distance. On: it is confirmed only by a **completed bar closing** at that distance (§15.5). |
 | Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). Also draws rejection signals as cyan diamonds (§16.6). |
-| Rejection signals: enabled | on | Emit a rejection signal when a revisit is pushed back out the side it came from (§16.6). |
+| Rejection signals: enabled | off | Emit a rejection signal when a revisit is pushed back out the side it came from (§16.6). |
 | Large trades: show bubbles | on | Draw large aggressive live trades as bubbles (§16.1). |
 | Large trade minimum size (contracts) | 100 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
 | Large trade merge window (ms) | 5 | Same-side prints at most this far apart are merged into one trade. 0 merges identical timestamps only. |
@@ -355,7 +355,7 @@ The subscribed `Symbol` instance is remembered, so the handler is always removed
 | SUBSCRIBED, waiting for first trade | Connected, nothing traded yet |
 | RECEIVING | At least one trade received |
 
-Chart status lines (when *Show live trade / order-flow status* is on):
+Chart status lines (when *Status: show full diagnostics* is on; otherwise only a feed line that is not RECEIVING, and the warnings, are shown):
 ```
 Live trades: RECEIVING | 12,345 received, 12,340 processed | queue 0/65,536 (peak 37) | lag 1 ms
 Live bid/ask (aggressor): AVAILABLE (99.8% of volume classified)
@@ -600,7 +600,7 @@ These are uncalibrated starting points: ES defaults, with presets for NQ and GC.
 | `MaxCandidateLifetime` | 120 s | 120 s | 120 s | Candidates expire after this |
 | `MaxOppositeMoveTicks` | 4 | 8 | 6 | Ticks beyond the opposite boundary that invalidate a candidate |
 | `MaxPendingEvents` | 10 000 | 10 000 | 10 000 | Undrained event bound; the oldest are dropped and counted |
-| `RejectionEnabled` | on | on | on | Emit rejection signals (§16.6) |
+| `RejectionEnabled` | off | off | off | Emit rejection signals (§16.6) |
 | `RejectionMaxTimeInZone` | 30 s | 30 s | 30 s | Longest touch that counts as a rejection; at most `ObservationWindow` |
 | `RejectionMinVolume` | 100 | 40 | 25 | Contracts traded while price was in the zone |
 | `RejectionMinAggressiveVolume` | 60 | 25 | 15 | Aggressive contracts pushing into the zone (buying from below, selling from above) |
@@ -643,10 +643,15 @@ Confirmed, Invalidated, Expired and Ended are terminal states. The zone is relea
 - The engine is created in `OnInit`, on the pipeline's tracker and the live trade processor, when *Absorption engine: enabled* and *Live trades: enabled* are both on.
 - `DrainLiveTrades` passes every **accepted** trade to `OnTrade`. Before each batch, it reports any new queue overflows or callback errors as data loss.
 - `ProcessPendingBars` passes each completed bar to `OnCompletedBar`. This is used only in completed-bar mode.
-- One status line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | rejections r bull / s bear | last: …`.
-- Two diagnostic lines below it show what the engine did with each revisit:
-  - `Revisits: n | no signal: rejected a, went through b, timed out c, zone retired d, data e | absorption blocked by: <rule> k, … | rejection blocked by: <rule> k, …`. *Revisits* counts every time price came back into an established zone from outside. The *no signal* counts cover revisits that produced neither an absorption candidate nor a rejection signal: *rejected* means price left on the side it came from, but a rejection rule failed. *Absorption blocked by* counts the first absorption rule that failed (for example *too short*, *low relative volume*, *no buy/sell imbalance*); *rejection blocked by* the first rejection rule that failed (*too long in zone*, *low volume*, *low bid/ask coverage*, *little aggression into zone*).
-  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss UTC -> REJECTION signal`. Other outcomes: *rejected, but not a rejection signal (low volume), absorption blocked by: too short*; *went through the zone*; *timed out*. Hover a zone to match its id.
+- Times in the status lines are in the chart's time zone (UTC only if converting fails).
+- Default (compact) status: one line, `Absorption ES | PRICE IN ZONE, watching | last: BULL candidate 7,357.75 @ 11:24:55 -> CONFIRMED 7,359.25 @ 11:25:40 | candidates b bull / s bear, confirmed x / y`.
+  - *PRICE IN ZONE, watching* appears only while price is inside an established zone it came back to, so the engine is measuring it now.
+  - *last* is the latest candidate and what became of it: nothing yet (still open), `-> CONFIRMED <price> @ <time>`, `-> expired @ <time>` or `-> invalidated @ <time>`. Before the first candidate it reads *none yet*.
+  - Below it, only if something is wrong: the live feed line when trades are not arriving, data warnings and errors.
+- With *Status: show full diagnostics* on, the full line: `Absorption (ES): n open | candidates b bull / s bear | confirmed x / y | expired e, invalidated i | rejections r bull / s bear | last: …`. The rejection counts appear only when rejection signals are enabled.
+- Diagnostic lines below it (full diagnostics only) show what the engine did with each revisit:
+  - `Revisits: n | no signal: rejected a, went through b, timed out c, zone retired d, data e`, then `Absorption blocked by: <rule> k, …` and, when rejection signals are on, `Rejection blocked by: <rule> k, …` on their own lines. *Revisits* counts every time price came back into an established zone from outside. The *no signal* counts cover revisits that produced neither an absorption candidate nor a rejection signal: *rejected* means price left on the side it came from, but a rejection rule failed. *Absorption blocked by* counts the first absorption rule that failed (for example *too short*, *low relative volume*, *no buy/sell imbalance*); *rejection blocked by* the first rejection rule that failed (*too long in zone*, *low volume*, *low bid/ask coverage*, *little aggression into zone*).
+  - `Last revisit: zone R-… entered at 6960.00 from above @ hh:mm:ss -> REJECTION signal`. Other outcomes: *rejected, but not a rejection signal (low volume), absorption blocked by: too short*; with rejection signals off, *pushed back out the side it came from*; *went through the zone*; *timed out*. Hover a zone to match its id.
   - `Saw: 2.3 s in zone | vol 140 (buy 95 / sell 45, delta +50) | rel. volume 1.4x | moved up 1 / down 3 ticks`: what the detector measured at its last evaluation of that revisit, over the last 30 s at most.
   - These come from `InteractionEndedEvent.LastCheck`, `LastMetrics` and `ExitedTowardApproach`.
 - No alerts, sounds, log messages per signal, or orders. Chart markers for candidates and confirmations were added afterwards (§16.2).
@@ -689,9 +694,9 @@ Run them the same way as before: `dotnet test HVNAbsorptionDetector\Tests\HVNAbs
 
 ### 15.13 Live test procedure (manual, not yet done)
 
-1. Build and deploy (§2) and restart Quantower. Open ES, 1-minute, and add the indicator. The status shows `Absorption (ES): waiting for live trades`, then the counts line once trades flow.
+1. Build and deploy (§2) and restart Quantower. Open ES, 1-minute, and add the indicator. Turn on *Status: show full diagnostics* for this test. The status shows `Absorption (ES): waiting for live trades`, then the counts line once trades flow.
 2. During active trading, watch for `open` to rise when price re-enters a drawn, established (solid) zone from outside. It should fall back to 0 when price leaves. *Revisits* should go up by one each time, and *Last revisit* should name that zone and, once price leaves, why no candidate was produced.
-3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss UTC` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
+3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
 4. Change a setting. All counts restart from 0.
 5. Record the number of revisits, candidates and confirmations per session, and the *blocked by* counts. Use these numbers to calibrate the presets.
 
@@ -806,6 +811,8 @@ Flickers fell by about 94 %, and zones live about 40 % longer. The number of zon
 All 223 unit tests pass, including the prefix-replay look-ahead test. The smoke test and the render probe pass as well.
 
 ### 16.6 Rejection signal
+
+**Off by default** since 2026-12-20: the focus is absorption at HVNs. Turn it on with *Rejection signals: enabled*. When off, no rejection markers are drawn and the status shows no rejection counts.
 
 **Why.** Live on 2026-12-18, price poked into a session zone from below for under 5 seconds and was pushed straight back out. It looked like a clean rejection, but it was not an absorption candidate: absorption needs price to *stall* in the zone for a minimum time while aggression fails to move it. A fast touch-and-reject is a different pattern, so it now has its own signal. At the same time, the absorption minimum time in the zone (`MinObservationDuration`) went from 5 s to 3 s.
 

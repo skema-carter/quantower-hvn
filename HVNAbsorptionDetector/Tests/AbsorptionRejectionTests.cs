@@ -196,7 +196,7 @@ namespace HVNAbsorptionDetector.Tests
         {
             Assert.Equal(TimeSpan.FromSeconds(3), AbsorptionDetectorSettings.Es().MinObservationDuration);
             Assert.Equal(TimeSpan.FromSeconds(3), AbsorptionDetectorSettings.Nq().MinObservationDuration);
-            Assert.True(AbsorptionDetectorSettings.Es().RejectionEnabled);
+            Assert.False(AbsorptionDetectorSettings.Es().RejectionEnabled);
             Assert.Equal((100.0, 60.0), (AbsorptionDetectorSettings.Es().RejectionMinVolume, AbsorptionDetectorSettings.Es().RejectionMinAggressiveVolume));
             Assert.Equal((40.0, 25.0), (AbsorptionDetectorSettings.ForInstrument("MNQ").RejectionMinVolume, AbsorptionDetectorSettings.ForInstrument("MNQ").RejectionMinAggressiveVolume));
             Assert.Equal((25.0, 15.0), (AbsorptionDetectorSettings.Gc().RejectionMinVolume, AbsorptionDetectorSettings.Gc().RejectionMinAggressiveVolume));

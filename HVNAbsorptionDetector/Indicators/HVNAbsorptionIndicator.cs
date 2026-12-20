@@ -120,11 +120,15 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Show zone labels", 53)]
         public bool ShowLabels { get; set; } = true;
 
-        [InputParameter("Show status / data capability", 54)]
+        [InputParameter("Show status", 54)]
         public bool ShowStatus { get; set; } = true;
 
-        [InputParameter("Show live trade / order-flow status", 55)]
-        public bool ShowLiveStatus { get; set; } = true;
+        /// <summary>
+        /// Off: one absorption line plus anything that is wrong (feed problems, data warnings, errors).
+        /// On: every status line (HVN counts, live trade counters, order flow, revisit diagnostics).
+        /// </summary>
+        [InputParameter("Status: show full diagnostics", 55)]
+        public bool ShowDiagnostics { get; set; }
 
         // ------------------------------------------------------------------ Live trades (Task 002)
         [InputParameter("Live trades: enabled", 60)]
@@ -162,7 +166,7 @@ namespace HVNAbsorptionDetector.Indicators
         public bool ShowAbsorptionMarkers { get; set; } = true;
 
         [InputParameter("Rejection signals: enabled", 74)]
-        public bool RejectionSignalsEnabled { get; set; } = true;
+        public bool RejectionSignalsEnabled { get; set; }
 
         // ------------------------------------------------------------------ Large-trade bubbles
         [InputParameter("Large trades: show bubbles", 80)]
@@ -204,7 +208,9 @@ namespace HVNAbsorptionDetector.Indicators
         private long absorptionLossMark;
         private long absorptionBullConfirmed, absorptionBearConfirmed;
         private string? absorptionLastSignal;
+        private string? absorptionLastCandidate, absorptionLastCandidateId;
         private volatile string? absorptionStatus;
+        private volatile string? absorptionCompactStatus;
         private long absorptionRevisits;
         private readonly long[] absorptionNoSignalByReason = new long[8];   // indexed by AbsorptionCloseReason
         private readonly Dictionary<AbsorptionCheck, long> absorptionNoSignalByCheck = new Dictionary<AbsorptionCheck, long>();
@@ -292,7 +298,9 @@ namespace HVNAbsorptionDetector.Indicators
                 absorptionLossMark = 0;
                 absorptionBullConfirmed = absorptionBearConfirmed = 0;
                 absorptionLastSignal = null;
+                absorptionLastCandidate = absorptionLastCandidateId = null;
                 absorptionStatus = null;
+                absorptionCompactStatus = null;
                 absorptionRevisits = 0;
                 Array.Clear(absorptionNoSignalByReason, 0, absorptionNoSignalByReason.Length);
                 absorptionNoSignalByCheck.Clear();
@@ -621,24 +629,33 @@ namespace HVNAbsorptionDetector.Indicators
                 switch (e)
                 {
                     case AbsorptionCandidate cand:
-                        absorptionLastSignal = string.Format(c, "{0} candidate {1} @ {2:HH:mm:ss} UTC",
-                            cand.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(cand.ReferencePrice), cand.TimestampUtc);
+                        absorptionLastSignal = string.Format(c, "{0} candidate {1} @ {2}",
+                            cand.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(cand.ReferencePrice), FormatEventTime(cand.TimestampUtc));
+                        absorptionLastCandidateId = cand.SignalId;
+                        absorptionLastCandidate = absorptionLastSignal;
                         break;
                     case ConfirmedAbsorptionSignal conf:
                         if (conf.Direction == AbsorptionSignalDirection.Bullish) absorptionBullConfirmed++; else absorptionBearConfirmed++;
-                        absorptionLastSignal = string.Format(c, "{0} confirmed {1} @ {2:HH:mm:ss} UTC",
-                            conf.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(conf.ConfirmationPrice), conf.TimestampUtc);
+                        absorptionLastSignal = string.Format(c, "{0} confirmed {1} @ {2}",
+                            conf.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(conf.ConfirmationPrice), FormatEventTime(conf.TimestampUtc));
+                        if (conf.CandidateSignalId == absorptionLastCandidateId && absorptionLastCandidate != null)
+                            absorptionLastCandidate += string.Format(c, " -> CONFIRMED {0} @ {1}", FormatPrice(conf.ConfirmationPrice), FormatEventTime(conf.TimestampUtc));
+                        break;
+                    case AbsorptionCandidateClosed closed:
+                        if (closed.CandidateSignalId == absorptionLastCandidateId && absorptionLastCandidate != null)
+                            absorptionLastCandidate += string.Format(c, " -> {0} @ {1}",
+                                closed.FinalState == AbsorptionInteractionState.Expired ? "expired" : "invalidated", FormatEventTime(closed.TimestampUtc));
                         break;
                     case InteractionStartedEvent started:
                         absorptionRevisits++;
                         absorptionLastRevisitId = started.InteractionId;
-                        absorptionLastRevisit = string.Format(c, "zone {0} entered at {1} from {2} @ {3:HH:mm:ss} UTC",
+                        absorptionLastRevisit = string.Format(c, "zone {0} entered at {1} from {2} @ {3}",
                             started.ZoneId, FormatPrice(started.EntryPrice),
-                            started.Approach == ApproachDirection.FromBelow ? "below" : "above", started.TimestampUtc);
+                            started.Approach == ApproachDirection.FromBelow ? "below" : "above", FormatEventTime(started.TimestampUtc));
                         break;
                     case RejectionSignal rej:
-                        absorptionLastSignal = string.Format(c, "{0} rejection {1} @ {2:HH:mm:ss} UTC",
-                            rej.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(rej.ExitPrice), rej.TimestampUtc);
+                        absorptionLastSignal = string.Format(c, "{0} rejection {1} @ {2}",
+                            rej.Direction == AbsorptionSignalDirection.Bullish ? "BULL" : "BEAR", FormatPrice(rej.ExitPrice), FormatEventTime(rej.TimestampUtc));
                         break;
                     case InteractionEndedEvent ended when ended.FinalState == AbsorptionInteractionState.Ended:
                     {
@@ -673,7 +690,7 @@ namespace HVNAbsorptionDetector.Indicators
                             else if (ended.RejectionCheck is RejectionCheck why)
                                 how = "rejected, but not a rejection signal (" + RejectionText(why) + ")";
                             else
-                                how = "rejected (rejection signals off)";
+                                how = "pushed back out the side it came from";
                             absorptionLastRevisit += " -> " + how
                                 + (rejectionSignal ? string.Empty : ", absorption blocked by: " + CheckText(ended.LastCheck));
                             if (ended.LastMetrics is AbsorptionMetrics m)
@@ -699,10 +716,10 @@ namespace HVNAbsorptionDetector.Indicators
 
             var s = engine.Statistics;
             absorptionStatus = string.Format(c,
-                "Absorption ({0}): {1} open | candidates {2} bull / {3} bear | confirmed {4} / {5} | expired {6}, invalidated {7} | rejections {8} bull / {9} bear{10}",
+                "Absorption ({0}): {1} open | candidates {2} bull / {3} bear | confirmed {4} / {5} | expired {6}, invalidated {7}{8}{9}",
                 engine.Settings.Instrument, s.OpenInteractions, s.BullishCandidates, s.BearishCandidates,
                 absorptionBullConfirmed, absorptionBearConfirmed, s.Expirations, s.Invalidations,
-                s.BullishRejections, s.BearishRejections,
+                engine.Settings.RejectionEnabled ? string.Format(c, " | rejections {0} bull / {1} bear", s.BullishRejections, s.BearishRejections) : string.Empty,
                 absorptionLastSignal != null ? " | last: " + absorptionLastSignal : string.Empty);
 
             var blockers = absorptionNoSignalByCheck.Where(kv => kv.Value > 0).OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
@@ -715,9 +732,17 @@ namespace HVNAbsorptionDetector.Indicators
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.InteractionTimeout],
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.ZoneRetired],
                 absorptionNoSignalByReason[(int)AbsorptionCloseReason.DataQuality],
-                blockers.Count > 0 ? " | absorption blocked by: " + string.Join(", ", blockers) : string.Empty,
-                rejectionWhy.Count > 0 ? " | rejection blocked by: " + string.Join(", ", rejectionWhy) : string.Empty)
+                blockers.Count > 0 ? "\nAbsorption blocked by: " + string.Join(", ", blockers) : string.Empty,
+                rejectionWhy.Count > 0 ? "\nRejection blocked by: " + string.Join(", ", rejectionWhy) : string.Empty)
                 + (absorptionLastRevisit != null ? "\nLast revisit: " + absorptionLastRevisit : string.Empty);
+
+            // Compact line for trading: the latest candidate and what became of it, the session counts, and whether price is in a zone.
+            absorptionCompactStatus = string.Format(c,
+                "Absorption {0}{1} | last: {2} | candidates {3} bull / {4} bear, confirmed {5} / {6}",
+                engine.Settings.Instrument,
+                s.OpenInteractions > 0 ? " | PRICE IN ZONE, watching" : string.Empty,
+                absorptionLastCandidate ?? "none yet",
+                s.BullishCandidates, s.BearishCandidates, absorptionBullConfirmed, absorptionBearConfirmed);
         }
 
         /// <summary>Short text for the first rejection rule that failed.</summary>
@@ -943,7 +968,7 @@ namespace HVNAbsorptionDetector.Indicators
         }
 
         /// <summary>Live status lines and live warnings, built from immutable snapshots (paint thread).</summary>
-        private void BuildLiveStatusLines(List<string> lines, List<string> warnings)
+        private LiveFeedState BuildLiveStatusLines(List<string> lines, List<string> warnings)
         {
             var c = CultureInfo.InvariantCulture;
             var s = liveStats;
@@ -972,16 +997,16 @@ namespace HVNAbsorptionDetector.Indicators
             {
                 case LiveFeedState.Disabled:
                     lines.Add("Live trades: OFF (disabled in settings)");
-                    return;
+                    return feed;
                 case LiveFeedState.NotSubscribed:
                     lines.Add("Live trades: NOT SUBSCRIBED");
-                    return;
+                    return feed;
                 case LiveFeedState.Disconnected:
                     lines.Add(string.Format(c, "Live trades: DISCONNECTED (connection {0}) | {1:N0} received before", connectionState, received));
                     break;
                 case LiveFeedState.WaitingForTrades:
                     lines.Add(string.Format(c, "Live trades: SUBSCRIBED, waiting for first trade (connection {0})", connectionState));
-                    return;
+                    return feed;
                 default:
                     lines.Add(string.Format(c, "Live trades: RECEIVING | {0:N0} received, {1:N0} processed | queue {2:N0}/{3:N0} (peak {4:N0}) | lag {5:0} ms",
                         received, s.ProcessedTrades, s.QueueDepth, s.QueueCapacity, s.QueueHighWaterMark, s.LastProcessingLag.TotalMilliseconds));
@@ -989,7 +1014,7 @@ namespace HVNAbsorptionDetector.Indicators
             }
 
             if (s.ProcessedTrades == 0)
-                return;
+                return feed;
 
             lines.Add(s.AggressorSummary(th));
             lines.Add(string.Format(c, "Live totals: vol {0:N0} | buy {1:N0} sell {2:N0} unknown {3:N0} | delta {4:+#,0;-#,0;0}",
@@ -1003,6 +1028,7 @@ namespace HVNAbsorptionDetector.Indicators
             }
 
             warnings.AddRange(s.GetWarnings(th).Take(4));
+            return feed;
         }
 
         private void ReportError(string stage, Exception ex)
@@ -1061,7 +1087,8 @@ namespace HVNAbsorptionDetector.Indicators
                 if (ShowAbsorptionMarkers)
                 {
                     orderFlowRenderer.RenderAbsorptionMarkers(graphics, window, absorptionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
-                    orderFlowRenderer.RenderRejectionMarkers(graphics, window, rejectionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+                    if (RejectionSignalsEnabled)
+                        orderFlowRenderer.RenderRejectionMarkers(graphics, window, rejectionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
                 }
 
                 if (ShowStatus)
@@ -1070,15 +1097,26 @@ namespace HVNAbsorptionDetector.Indicators
                     var lines = new List<string>();
                     var liveLines = new List<string>();
                     var liveWarnings = new List<string>();
-                    if (ShowLiveStatus)
+                    var feed = BuildLiveStatusLines(liveLines, liveWarnings);
+                    if (ShowDiagnostics)
                     {
-                        BuildLiveStatusLines(liveLines, liveWarnings);
                         var absorptionLine = absorptionStatus;
                         if (absorptionLine != null)
                             liveLines.Add(absorptionLine);
                         var revisitLines = absorptionRevisitStatus;
                         if (absorptionLine != null && revisitLines != null)
                             liveLines.AddRange(revisitLines.Split('\n'));
+                    }
+                    else
+                    {
+                        // Compact: the absorption line, plus the feed line only when trades are not arriving normally.
+                        var feedLine = feed != LiveFeedState.Receiving && liveLines.Count > 0 ? liveLines[0] : null;
+                        liveLines.Clear();
+                        var compact = absorptionCompactStatus;
+                        if (compact != null)
+                            liveLines.Add(compact);
+                        if (feedLine != null)
+                            liveLines.Add(feedLine);
                     }
 
                     int warningsFrom;
@@ -1091,8 +1129,9 @@ namespace HVNAbsorptionDetector.Indicators
                     }
                     else
                     {
-                        for (int i = 0; i < s.WarningsFrom && i < s.Lines.Count; i++)
-                            lines.Add(s.Lines[i]);
+                        if (ShowDiagnostics)
+                            for (int i = 0; i < s.WarningsFrom && i < s.Lines.Count; i++)
+                                lines.Add(s.Lines[i]);
                         lines.AddRange(liveLines);
                         warningsFrom = lines.Count;
                         for (int i = s.WarningsFrom; i < s.Lines.Count; i++)
@@ -1120,6 +1159,19 @@ namespace HVNAbsorptionDetector.Indicators
         }
 
         private string FormatTimeSeconds(DateTime utc) => ToChartTime(utc).ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+
+        /// <summary>Time of day in the chart's time zone, for status text built on the processing thread; UTC if that fails.</summary>
+        private string FormatEventTime(DateTime utc)
+        {
+            try
+            {
+                return ToChartTime(utc).ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return utc.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " UTC";
+            }
+        }
 
         private DateTime ToChartTime(DateTime utc)
         {

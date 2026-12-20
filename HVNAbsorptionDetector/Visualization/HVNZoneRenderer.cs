@@ -24,6 +24,7 @@ namespace HVNAbsorptionDetector.Visualization
         private readonly Font statusFont = new Font("Segoe UI", 8f, FontStyle.Regular);
         private readonly SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
         private readonly SolidBrush tooltipBack = new SolidBrush(Color.FromArgb(225, 24, 26, 32));
+        private readonly SolidBrush statusBack = new SolidBrush(Color.FromArgb(200, 18, 21, 28));
         private readonly Pen tooltipBorder = new Pen(Color.FromArgb(200, 120, 120, 140), 1f);
         private readonly SolidBrush textBrush = new SolidBrush(Color.FromArgb(235, 235, 235));
         private readonly SolidBrush warnBrush = new SolidBrush(Color.FromArgb(255, 200, 80));
@@ -115,8 +116,19 @@ namespace HVNAbsorptionDetector.Visualization
 
         public void RenderStatus(Graphics g, Rectangle client, IReadOnlyList<string> lines, int warningsFromIndex)
         {
+            if (lines.Count == 0)
+                return;
+
             float x = client.Left + 6;
             float y = client.Top + 44; // below the chart's symbol caption and the indicator's own name label
+
+            // Opaque-ish panel so bubbles and candles behind the text do not make it unreadable.
+            float lineHeight = statusFont.GetHeight(g) + 1;
+            float width = 0;
+            foreach (var line in lines)
+                width = Math.Max(width, g.MeasureString(line, statusFont).Width);
+            g.FillRectangle(statusBack, x - 4, y - 2, width + 6, lineHeight * lines.Count + 3);
+
             for (int i = 0; i < lines.Count; i++)
             {
                 g.DrawString(lines[i], statusFont, shadowBrush, x + 1, y + 1);
@@ -195,6 +207,7 @@ namespace HVNAbsorptionDetector.Visualization
             tooltipFont.Dispose();
             statusFont.Dispose();
             shadowBrush.Dispose();
+            statusBack.Dispose();
             tooltipBack.Dispose();
             tooltipBorder.Dispose();
             textBrush.Dispose();

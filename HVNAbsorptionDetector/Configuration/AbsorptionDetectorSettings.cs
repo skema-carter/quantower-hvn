@@ -94,7 +94,7 @@ namespace HVNAbsorptionDetector.Configuration
         /// Emit a rejection signal when a revisit leaves the zone on the side it came from (beyond the exit distance) before
         /// any absorption candidate, and the rules below pass.
         /// </summary>
-        public bool RejectionEnabled { get; init; } = true;
+        public bool RejectionEnabled { get; init; } = false;
 
         /// <summary>Longest time in the zone that still counts as a rejection. Clamped to at most <see cref="ObservationWindow"/>.</summary>
         public TimeSpan RejectionMaxTimeInZone { get; init; } = TimeSpan.FromSeconds(30);
