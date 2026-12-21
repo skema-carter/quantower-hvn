@@ -86,7 +86,7 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Absorption: show markers on chart | on | Draw candidates and confirmations as gold triangles (§16.2). Also draws rejection signals as cyan diamonds (§16.6). |
 | Rejection signals: enabled | off | Emit a rejection signal when a revisit is pushed back out the side it came from (§16.6). |
 | Large trades: show bubbles | on | Draw large aggressive live trades as bubbles (§16.1). |
-| Large trade minimum size (contracts) | 100 | Smallest merged trade drawn as a bubble. Tune per instrument and session. |
+| Large trade minimum size (contracts, 0 = auto: ES 100, NQ 40) | 0 (auto) | Smallest merged trade drawn as a bubble. 0 picks it from the instrument: ES/MES 100, NQ/MNQ 40, others 25 (§16.8). Any other value is used as is. |
 | Large trade merge window (ms) | 5 | Same-side prints at most this far apart are merged into one trade. 0 merges identical timestamps only. |
 | Large trade bubble scale | 4.0 | Multiplies every bubble's radius (0.25–10). At 4.0, a trade at the minimum size is 20 px in radius and the largest are capped at 60 px. |
 
@@ -719,7 +719,7 @@ Added after Task 003, so that order flow and absorption signals can be read on t
   - each print follows the previous one by at most the *merge window* (5 ms).
   
   Prints with no aggressor side are never merged.
-- **Shown** when the merged size is at least the *minimum size* (100). A trade that is still merging is drawn immediately and grows.
+- **Shown** when the merged size is at least the *minimum size* (auto: ES 100, NQ 40; §16.8). A trade that is still merging is drawn immediately and grows.
 - **Drawing:**
   - The bubble sits at the trade's time and its volume-weighted average price.
   - **Green** = aggressive buy (lifted the offer). **Red** = aggressive sell (hit the bid). **Grey** = no side.
@@ -777,7 +777,7 @@ Markers are drawn in gold at the candidate's time and reference price:
 
 - **Zones start where their volume began.** Each zone is drawn from `VolumeStartUtc` (§5) instead of starting abruptly at its establishment. Until `EstablishedAt` it is lighter, with faint dashed edges, because it was still forming and was not usable. From then on it is drawn at full strength. Hover a zone to see *Vol. from*.
 - **Status text** starts one line lower (44 px below the chart's top), so it no longer runs under Quantower's own indicator-name label.
-- **Bubbles** default to a minimum size of 100 contracts and a scale of 4.0. A saved chart keeps the values it was saved with.
+- **Bubbles** default to a scale of 4.0 and, since 2026-12-21, an automatic minimum size (§16.8). A saved chart keeps the values it was saved with.
 - **Changing any setting re-initializes the indicator.** Bubbles and absorption markers collected so far are cleared, because they come from live trades only.
 
 ### 16.5 Zone hysteresis (keep vs create thresholds)
@@ -861,7 +861,7 @@ A mutation check broke the logic six ways, and every one was caught:
 
 The render probe checks the bearish and bullish markers' position, arrow direction and tooltip. All 237 unit tests, the smoke test and the render probe pass.
 
-**Using it on NQ.** The *Absorption preset* is *Auto* by default, so an NQ or MNQ chart uses the NQ column of §15.6 automatically. Since 2026-12-21 the zone settings have an NQ preset too (§16.7). A large-trade minimum size of 100 also suits NQ: other traders' NQ charts show bubbles from about 110 contracts.
+**Using it on NQ.** The *Absorption preset* is *Auto* by default, so an NQ or MNQ chart uses the NQ column of §15.6 automatically. Since 2026-12-21 the zone settings have an NQ preset too (§16.7). The large-trade minimum is automatic too: 40 contracts on NQ (§16.8). An earlier version of this README said 100 suited NQ; a live NQ morning on 2026-12-21 showed no merged trade of 100 or more, so that was wrong.
 
 ### 16.7 Thin-band zones and the NQ zone preset
 
@@ -891,3 +891,24 @@ NQ spreads its volume over roughly 4–5 times as many ticks as ES, so its windo
 - the presets, Custom, and normalization.
 
 Four deliberate bugs were each caught: tracking on bands, keep detections without a band, volume summed over the node, and edges ignoring the band. The smoke test checks that an MNQ chart gets the NQ preset, that *Custom* keeps the inputs, and the status line. The render probe shows the new label and tooltip. All 243 unit tests pass.
+
+### 16.8 Automatic bubble size and the size readout
+
+Added on 2026-12-21, after a live NQ morning at a minimum of 100 contracts drew no bubbles at all.
+
+- **Auto minimum.** *Large trade minimum size* is now 0 by default, meaning automatic by instrument (`LargeTradeSettings.DefaultMinQuantity`):
+
+  | Root | Minimum |
+  |---|---|
+  | ES, MES | 100 |
+  | NQ, MNQ | 40 |
+  | Anything else | 25 |
+
+  An NQ contract is worth about 1.5 ES contracts and NQ trades about 2.5 times fewer contracts, so 40 on NQ is roughly as rare as 100 on ES. The micro contracts use their full-size values until they are tuned. Any value above 0 is used as is. **A chart saved with 100 keeps 100**: set it to 0 to get the automatic value.
+- **Size readout.** With *Status: show full diagnostics* and bubbles on, one more status line:
+
+  `Large trades: bubbles from 40 (auto NQ), 12 shown | sizes seen >=20: 340, >=40: 12, >=60: 4, >=100: 0, >=200: 0 | biggest 87 sell @ 06:31:04`
+
+  It counts **every** merged trade since the indicator started, shown or not, using the same merge rule as the bubbles. Use it to choose the minimum from what the instrument really trades: a minimum where a few to a few dozen trades per hour qualify keeps only the trades that stand out.
+- **Tests:** `SizeTallyAndBiggestCountEveryMergedTradeShownOrNot`, `DefaultMinimumSizePerInstrument`. The offline smoke test checks the readout line on the real drain path.
+- **Not yet checked live.** Whether 40 is the right NQ minimum must come from the readout on a live session.

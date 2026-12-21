@@ -196,8 +196,8 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Large trades: show bubbles", 80)]
         public bool ShowLargeTrades { get; set; } = true;
 
-        [InputParameter("Large trade minimum size (contracts)", 81, 1, 100000, 1, 0)]
-        public int LargeTradeMinSize { get; set; } = 100;
+        [InputParameter("Large trade minimum size (contracts, 0 = auto: ES 100, NQ 40)", 81, 0, 100000, 1, 0)]
+        public int LargeTradeMinSize { get; set; }
 
         [InputParameter("Large trade merge window (ms)", 82, 0, 1000, 1, 0)]
         public int LargeTradeMergeMs { get; set; } = 5;
@@ -250,6 +250,9 @@ namespace HVNAbsorptionDetector.Indicators
         private LargeTradeAggregator? largeTrades;
         private long largeTradesVersion;
         private volatile LargeTrade[] largeTradeSnapshot = Array.Empty<LargeTrade>();
+        private double largeTradeMin = 100;
+        private string largeTradeMinSource = string.Empty;
+        private volatile string? largeTradeStatus;
 
         private HVNPipeline? pipeline;
         private TickNormalizer? normalizer;
@@ -339,6 +342,7 @@ namespace HVNAbsorptionDetector.Indicators
                 largeTrades = null;
                 largeTradesVersion = 0;
                 largeTradeSnapshot = Array.Empty<LargeTrade>();
+                largeTradeStatus = null;
 
                 try
                 {
@@ -366,9 +370,11 @@ namespace HVNAbsorptionDetector.Indicators
                         var factory = new TradePrintFactory(normalizer, symbol.Id ?? symbol.Name ?? string.Empty, flow.AllowNonPositivePrices);
                         ingestor = new TradeIngestor(factory, new TradeEventQueue(flow.QueueCapacity));
                         subscribeTo = symbol;
+                        largeTradeMin = LargeTradeMinSize > 0 ? LargeTradeMinSize : LargeTradeSettings.DefaultMinQuantity(symbol.Root);
+                        largeTradeMinSource = LargeTradeMinSize > 0 ? "set" : "auto " + (symbol.Root ?? "?");
                         largeTrades = new LargeTradeAggregator(new LargeTradeSettings
                         {
-                            MinQuantity = LargeTradeMinSize,
+                            MinQuantity = largeTradeMin,
                             MergeWindow = TimeSpan.FromMilliseconds(LargeTradeMergeMs),
                         });
 
@@ -585,6 +591,9 @@ namespace HVNAbsorptionDetector.Indicators
                         largeTradesVersion = bubbles.Version;
                         largeTradeSnapshot = bubbles.Snapshot();
                     }
+
+                    if (bubbles != null && ShowDiagnostics)
+                        largeTradeStatus = FormatLargeTradeStatus(bubbles);
 
                     if (engine != null)
                         CollectAbsorptionEvents(engine);
@@ -1122,7 +1131,7 @@ namespace HVNAbsorptionDetector.Indicators
                 renderer.RenderZones(graphics, window, visible, tickSize, FormatPrice, FormatTime, args.MousePosition, ShowLabels);
 
                 if (ShowLargeTrades)
-                    orderFlowRenderer.RenderLargeTrades(graphics, window, largeTradeSnapshot, LargeTradeMinSize, LargeTradeBubbleScale, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
+                    orderFlowRenderer.RenderLargeTrades(graphics, window, largeTradeSnapshot, largeTradeMin, LargeTradeBubbleScale, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
                 if (ShowAbsorptionMarkers)
                 {
                     orderFlowRenderer.RenderAbsorptionMarkers(graphics, window, absorptionMarkerSnapshot, from, to, FormatPrice, FormatTimeSeconds, args.MousePosition);
@@ -1145,6 +1154,9 @@ namespace HVNAbsorptionDetector.Indicators
                         var revisitLines = absorptionRevisitStatus;
                         if (absorptionLine != null && revisitLines != null)
                             liveLines.AddRange(revisitLines.Split('\n'));
+                        var bubbleLine = largeTradeStatus;
+                        if (bubbleLine != null && ShowLargeTrades)
+                            liveLines.Add(bubbleLine);
                     }
                     else
                     {
@@ -1195,6 +1207,24 @@ namespace HVNAbsorptionDetector.Indicators
             {
                 graphics.SetClip(previousClip);
             }
+        }
+
+        /// <summary>
+        /// "Large trades: bubbles from 40 (auto NQ), 12 shown | sizes seen >=20: 340, >=40: 12, ... | biggest 87 sell @ 06:31:04".
+        /// Counts every merged trade, shown or not, so the minimum can be set from what the instrument really trades.
+        /// </summary>
+        private string FormatLargeTradeStatus(LargeTradeAggregator a)
+        {
+            var c = CultureInfo.InvariantCulture;
+            var counts = a.SizeCounts();
+            var buckets = string.Join(", ", LargeTradeAggregator.SizeBuckets.Select((b, i) => string.Format(c, ">={0:0}: {1:N0}", b, counts[i])));
+            var biggest = a.BiggestQuantity > 0
+                ? string.Format(c, "biggest {0:N0} {1} @ {2}", a.BiggestQuantity,
+                    a.BiggestSide == AggressorSide.Buy ? "buy" : a.BiggestSide == AggressorSide.Sell ? "sell" : "unknown side",
+                    FormatEventTime(a.BiggestUtc))
+                : "no trades yet";
+            return string.Format(c, "Large trades: bubbles from {0:N0} ({1}), {2:N0} shown | sizes seen {3} | {4}",
+                a.Settings.MinQuantity, largeTradeMinSource, a.LargeTradeCount, buckets, biggest);
         }
 
         private string FormatTimeSeconds(DateTime utc) => ToChartTime(utc).ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);

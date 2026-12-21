@@ -143,6 +143,46 @@ namespace HVNAbsorptionDetector.Tests
         }
 
         [Fact]
+        public void SizeTallyAndBiggestCountEveryMergedTradeShownOrNot()
+        {
+            var a = Agg(min: 100);
+            Assert.Equal(0, a.BiggestQuantity);
+            Add(a, 0, 0, 15, AggressorSide.Buy);
+            Add(a, 1, 0, 10, AggressorSide.Buy);     // merges: 25
+            Add(a, 100, 0, 45, AggressorSide.Sell);  // 45
+            Add(a, 200, 0, 30, AggressorSide.Sell);
+            Add(a, 202, 1, 35, AggressorSide.Sell);  // merges: 65, still open
+            Add(a, 400, 0, 19, AggressorSide.Unknown);
+
+            // Buckets 20, 40, 60, 100, 200: 25, 45 and 65 are counted; 19 is not.
+            Assert.Equal(new long[] { 3, 2, 1, 0, 0 }, a.SizeCounts());
+            Assert.Equal(65, a.BiggestQuantity);
+            Assert.Equal(AggressorSide.Sell, a.BiggestSide);
+            Assert.Equal(Trade(200, 0, 30, AggressorSide.Sell).TimestampUtc, a.BiggestUtc);
+            Assert.Empty(a.Snapshot()); // none reached the minimum of 100
+
+            // The trade still merging is counted too, once.
+            Add(a, 500, 0, 150, AggressorSide.Buy);
+            Assert.Equal(new long[] { 4, 3, 2, 1, 0 }, a.SizeCounts());
+            Add(a, 501, 0, 60, AggressorSide.Buy);  // merges: 210
+            Assert.Equal(new long[] { 4, 3, 2, 1, 1 }, a.SizeCounts());
+            Assert.Equal(210, a.BiggestQuantity);
+            Assert.Equal(AggressorSide.Buy, a.BiggestSide);
+            Assert.Equal(1, a.LargeTradeCount);
+        }
+
+        [Fact]
+        public void DefaultMinimumSizePerInstrument()
+        {
+            Assert.Equal(100, LargeTradeSettings.DefaultMinQuantity("ES"));
+            Assert.Equal(100, LargeTradeSettings.DefaultMinQuantity("mes"));
+            Assert.Equal(40, LargeTradeSettings.DefaultMinQuantity("NQ"));
+            Assert.Equal(40, LargeTradeSettings.DefaultMinQuantity(" MNQ "));
+            Assert.Equal(25, LargeTradeSettings.DefaultMinQuantity("GC"));
+            Assert.Equal(25, LargeTradeSettings.DefaultMinQuantity(null));
+        }
+
+        [Fact]
         public void BubbleAreaIsProportionalToSize()
         {
             Assert.Equal(LargeTradeBubble.BaseRadius, LargeTradeBubble.Radius(25, 25, 1.0), 4);

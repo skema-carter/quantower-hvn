@@ -18,6 +18,26 @@ namespace HVNAbsorptionDetector.Data
         /// <summary>Most recent large trades kept (memory bound). Older ones are dropped and counted.</summary>
         public int MaxStored { get; init; } = 5000;
 
+        /// <summary>
+        /// Default minimum size for an instrument root, used when the indicator's size input is 0 (auto). ES/MES 100 and
+        /// NQ/MNQ 40: an NQ contract is worth about 1.5 ES contracts and NQ trades about 2.5 times fewer contracts, so 100 on
+        /// ES is about as rare as 40 on NQ. Micro contracts use their full-size values until they are tuned. Others: 25.
+        /// </summary>
+        public static double DefaultMinQuantity(string? root)
+        {
+            switch ((root ?? string.Empty).Trim().ToUpperInvariant())
+            {
+                case "ES":
+                case "MES":
+                    return 100;
+                case "NQ":
+                case "MNQ":
+                    return 40;
+                default:
+                    return 25;
+            }
+        }
+
         public LargeTradeSettings Normalized() => this with
         {
             MinQuantity = MinQuantity > 0 && !double.IsInfinity(MinQuantity) ? MinQuantity : 25,
@@ -90,6 +110,10 @@ namespace HVNAbsorptionDetector.Data
         private double blockHigh;
         private int blockPrints;
         private long nextId;
+        private readonly long[] sizeCounts = new long[SizeBuckets.Length];
+
+        /// <summary>Sizes the <see cref="SizeCounts"/> tally counts merged trades at or above, to help choose the minimum.</summary>
+        public static readonly double[] SizeBuckets = { 20, 40, 60, 100, 200 };
 
         public LargeTradeAggregator(LargeTradeSettings settings)
         {
@@ -109,6 +133,27 @@ namespace HVNAbsorptionDetector.Data
         /// <summary>Number of large trades found so far (including the one still merging, if it is large).</summary>
         public long LargeTradeCount { get; private set; }
 
+        /// <summary>
+        /// Merged trades of every size seen so far (shown or not) at or above each of <see cref="SizeBuckets"/>, counting
+        /// the one still merging. Lets the minimum be chosen from what the instrument actually trades.
+        /// </summary>
+        public long[] SizeCounts()
+        {
+            var result = (long[])sizeCounts.Clone();
+            if (hasBlock)
+                for (int i = 0; i < SizeBuckets.Length; i++)
+                    if (blockQuantity >= SizeBuckets[i])
+                        result[i]++;
+            return result;
+        }
+
+        /// <summary>Biggest merged trade seen so far (shown or not); zero size before the first trade.</summary>
+        public double BiggestQuantity { get; private set; }
+
+        public AggressorSide BiggestSide { get; private set; }
+
+        public DateTime BiggestUtc { get; private set; }
+
         public void Add(in TradePrint trade)
         {
             if (!(trade.Quantity > 0) || double.IsInfinity(trade.Quantity))
@@ -124,6 +169,7 @@ namespace HVNAbsorptionDetector.Data
                 if (trade.Price > blockHigh) blockHigh = trade.Price;
                 if (ts > blockEndTicks) blockEndTicks = ts;
                 blockPrints++;
+                NoteBiggest();
                 if (blockQuantity >= Settings.MinQuantity)
                 {
                     if (!wasLarge)
@@ -145,6 +191,7 @@ namespace HVNAbsorptionDetector.Data
             blockLow = trade.Price;
             blockHigh = trade.Price;
             blockPrints = 1;
+            NoteBiggest();
             if (blockQuantity >= Settings.MinQuantity)
             {
                 LargeTradeCount++;
@@ -174,11 +221,23 @@ namespace HVNAbsorptionDetector.Data
             => new LargeTrade(blockId, new DateTime(blockStartTicks, DateTimeKind.Utc), new DateTime(blockEndTicks, DateTimeKind.Utc),
                 blockSide, blockQuantity, blockPriceVolume / blockQuantity, blockLow, blockHigh, blockPrints);
 
+        private void NoteBiggest()
+        {
+            if (blockQuantity <= BiggestQuantity)
+                return;
+            BiggestQuantity = blockQuantity;
+            BiggestSide = blockSide;
+            BiggestUtc = new DateTime(blockStartTicks, DateTimeKind.Utc);
+        }
+
         private void CloseBlock()
         {
             if (!hasBlock)
                 return;
             hasBlock = false;
+            for (int i = 0; i < SizeBuckets.Length; i++)
+                if (blockQuantity >= SizeBuckets[i])
+                    sizeCounts[i]++;
             if (blockQuantity < Settings.MinQuantity)
                 return;
 
