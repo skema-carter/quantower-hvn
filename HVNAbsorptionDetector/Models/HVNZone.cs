@@ -21,9 +21,17 @@ namespace HVNAbsorptionDetector.Models
         /// <summary>Trading-session identifier (trade date) for session zones; null for rolling zones.</summary>
         public string? SessionId { get; init; }
 
+        /// <summary>
+        /// Zone edges: drawn, and used by the absorption engine. With a fixed band these are the peak ± the band half-width;
+        /// otherwise the node's extent (<see cref="NodeLowerTick"/>..<see cref="NodeUpperTick"/>).
+        /// </summary>
         public long LowerTick { get; init; }
         public long UpperTick { get; init; }
         public long PeakTick { get; init; }
+
+        /// <summary>The node's extent in the profile. Used to match the zone from one bar to the next.</summary>
+        public long NodeLowerTick { get; init; }
+        public long NodeUpperTick { get; init; }
 
         public double LowerPrice { get; init; }
         public double UpperPrice { get; init; }
@@ -31,6 +39,10 @@ namespace HVNAbsorptionDetector.Models
 
         /// <summary>Sum of raw volume across all levels from LowerPrice to UpperPrice inclusive.</summary>
         public double TotalVolume { get; init; }
+
+        /// <summary>Aggressive buy / sell volume over the same levels (0 when the profile has no bid/ask data).</summary>
+        public double BuyVolume { get; init; }
+        public double SellVolume { get; init; }
 
         /// <summary>Smoothed volume at the dominant peak.</summary>
         public double PeakVolume { get; init; }

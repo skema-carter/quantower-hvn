@@ -48,6 +48,18 @@ namespace HVNAbsorptionDetector.Detection
         public double Prominence { get; init; }
         public double Strength { get; init; }
 
+        /// <summary>
+        /// Zone edges to draw and to measure absorption from, set by the pipeline (a fixed band around the peak, or the node
+        /// itself). Null: use <see cref="LowerTick"/>..<see cref="UpperTick"/>.
+        /// </summary>
+        public long? BandLowerTick { get; init; }
+        public long? BandUpperTick { get; init; }
+
+        /// <summary>Raw total / buy / sell volume over the band (set by the pipeline; null: <see cref="TotalVolume"/>, no split).</summary>
+        public double? BandVolume { get; init; }
+        public double BandBuyVolume { get; init; }
+        public double BandSellVolume { get; init; }
+
         /// <summary>1 = strongest. 0 until ranked by the detector.</summary>
         public int Rank { get; init; }
 

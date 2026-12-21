@@ -15,6 +15,16 @@ namespace HVNAbsorptionDetector.Configuration
         Triangular = 2,
     }
 
+    /// <summary>How a zone's price edges are drawn and used by the absorption engine.</summary>
+    public enum ZoneWidthMode
+    {
+        /// <summary>Edges follow the node's shape in the profile (<see cref="HVNSettings.BoundaryFraction"/>).</summary>
+        ProfileShape = 0,
+
+        /// <summary>A fixed band of ±<see cref="HVNSettings.BandHalfWidthTicks"/> around the node's peak price.</summary>
+        FixedBand = 1,
+    }
+
     /// <summary>
     /// All tunable parameters. Pure POCO (no Quantower types) so it can be used by tests and ported
     /// to research code. Distances are in ticks of the instrument.
@@ -59,6 +69,15 @@ namespace HVNAbsorptionDetector.Configuration
         /// <summary>Zone edge = Surrounding + fraction * (Peak - Surrounding). 0.5 = half-prominence width.</summary>
         public double BoundaryFraction { get; set; } = 0.5;
 
+        /// <summary>
+        /// Zone edges. The node's extent in the profile (from <see cref="BoundaryFraction"/>) is always found and used to
+        /// track the zone from bar to bar; this setting decides the edges that are drawn and that absorption measures from.
+        /// </summary>
+        public ZoneWidthMode ZoneWidthMode { get; set; } = ZoneWidthMode.ProfileShape;
+
+        /// <summary>With <see cref="ZoneWidthMode.FixedBand"/>: the band is the peak tick ± this many ticks.</summary>
+        public int BandHalfWidthTicks { get; set; } = 2;
+
         /// <summary>Epsilon (volume units, i.e. contracts) used as the floor of denominators.</summary>
         public double VolumeEpsilon { get; set; } = 1.0;
 
@@ -81,6 +100,44 @@ namespace HVNAbsorptionDetector.Configuration
 
         public HVNSettings Clone() => (HVNSettings)MemberwiseClone();
 
+        /// <summary>True for symbol roots that have a zone preset (ES/MES, NQ/MNQ).</summary>
+        public static bool HasInstrumentPreset(string? root) => PresetKey(root) != null;
+
+        /// <summary>
+        /// Copy with the tick-based zone settings of the instrument preset: smoothing radius, local window, merge distance and
+        /// band half-width. NQ spreads its volume over several times as many ticks as ES, so its values are larger. Other
+        /// roots return an unchanged copy. Starting points, not calibrated.
+        /// </summary>
+        public HVNSettings WithInstrumentPreset(string? root)
+        {
+            var s = Clone();
+            switch (PresetKey(root))
+            {
+                case "ES":
+                    s.SmoothingRadiusTicks = 3;
+                    s.LocalWindowTicks = 20;
+                    s.MergeDistanceTicks = 2;
+                    s.BandHalfWidthTicks = 2;
+                    break;
+                case "NQ":
+                    s.SmoothingRadiusTicks = 5;
+                    s.LocalWindowTicks = 80;
+                    s.MergeDistanceTicks = 4;
+                    s.BandHalfWidthTicks = 3;
+                    break;
+            }
+
+            return s;
+        }
+
+        private static string? PresetKey(string? root)
+        {
+            string r = (root ?? string.Empty).Trim().ToUpperInvariant();
+            if (r == "ES" || r == "MES") return "ES";
+            if (r == "NQ" || r == "MNQ") return "NQ";
+            return null;
+        }
+
         /// <summary>Returns a copy with every value clamped to a valid range.</summary>
         public HVNSettings Normalized()
         {
@@ -96,6 +153,8 @@ namespace HVNAbsorptionDetector.Configuration
             s.MergeDistanceTicks = Clamp(s.MergeDistanceTicks, 0, 1000);
             s.MinZoneWidthTicks = Clamp(s.MinZoneWidthTicks, 1, 1000);
             s.LocalWindowTicks = Clamp(s.LocalWindowTicks, 1, 10_000);
+            s.BandHalfWidthTicks = Clamp(s.BandHalfWidthTicks, 0, 1000);
+            s.ZoneWidthMode = s.ZoneWidthMode == ZoneWidthMode.FixedBand ? ZoneWidthMode.FixedBand : ZoneWidthMode.ProfileShape;
             s.BoundaryFraction = ClampFinite(s.BoundaryFraction, 0.0, 1.0, 0.5);
             s.VolumeEpsilon = ClampFinite(s.VolumeEpsilon, 1e-12, 1e12, 1.0);
             s.ConfirmationBars = Clamp(s.ConfirmationBars, 1, 10_000);

@@ -28,6 +28,8 @@ namespace HVNAbsorptionDetector.Visualization
         private readonly Pen tooltipBorder = new Pen(Color.FromArgb(200, 120, 120, 140), 1f);
         private readonly SolidBrush textBrush = new SolidBrush(Color.FromArgb(235, 235, 235));
         private readonly SolidBrush warnBrush = new SolidBrush(Color.FromArgb(255, 200, 80));
+        public static readonly Color BuyersColor = Color.FromArgb(80, 220, 120);
+        public static readonly Color SellersColor = Color.FromArgb(255, 95, 95);
 
         public void RenderZones(
             Graphics g,
@@ -111,7 +113,7 @@ namespace HVNAbsorptionDetector.Visualization
             }
 
             if (hovered != null)
-                DrawTooltip(g, client, hovered, formatPrice, formatTime, mouse);
+                DrawTooltip(g, client, hovered, tickSize, formatPrice, formatTime, mouse);
         }
 
         public void RenderStatus(Graphics g, Rectangle client, IReadOnlyList<string> lines, int warningsFromIndex)
@@ -139,26 +141,47 @@ namespace HVNAbsorptionDetector.Visualization
 
         private void DrawLabel(Graphics g, HVNZone z, Func<double, string> formatPrice, float x1, float x2, float yTop, Color color, double fade)
         {
-            string text = string.Format(CultureInfo.InvariantCulture, "{0}{1} {2}  RV {3:0.0}  P {4:0.00}",
+            // "S 26,815.25  1,234 | 56%": source, peak price, volume in the zone, and the dominant side's share of it
+            // (green = buyers, red = sellers). RV / prominence are in the tooltip.
+            var c = CultureInfo.InvariantCulture;
+            string text = string.Format(c, "{0}{1} {2}  {3:N0}",
                 z.ProfileSource == ProfileType.Session ? "S" : "R",
                 z.IsEstablished ? string.Empty : "?",
                 formatPrice(z.PeakPrice),
-                z.RelativeVolume,
-                z.Prominence);
+                z.TotalVolume);
+            double classified = z.BuyVolume + z.SellVolume;
+            bool buyers = z.BuyVolume >= z.SellVolume;
+            string share = classified > 0
+                ? string.Format(c, " | {0:0}%", 100.0 * Math.Max(z.BuyVolume, z.SellVolume) / classified)
+                : string.Empty;
+
             SizeF size = g.MeasureString(text, labelFont);
-            if (size.Width + 8 > x2 - x1)
+            SizeF shareSize = share.Length > 0 ? g.MeasureString(share, labelFont) : SizeF.Empty;
+            float width = size.Width + shareSize.Width;
+            if (width + 8 > x2 - x1)
                 return;
 
-            float x = x2 - size.Width - 4;
+            float x = x2 - width - 4;
             float y = yTop - size.Height;
             using (var brush = new SolidBrush(Color.FromArgb(Alpha(255 * fade), color)))
             {
                 g.DrawString(text, labelFont, shadowBrush, x + 1, y + 1);
                 g.DrawString(text, labelFont, brush, x, y);
             }
+
+            if (share.Length > 0)
+            {
+                // MeasureString pads both ends; pull the second part back so the two read as one label.
+                float xs = x + size.Width - labelFont.Size * 0.6f;
+                using (var shareBrush = new SolidBrush(Color.FromArgb(Alpha(255 * fade), buyers ? BuyersColor : SellersColor)))
+                {
+                    g.DrawString(share, labelFont, shadowBrush, xs + 1, y + 1);
+                    g.DrawString(share, labelFont, shareBrush, xs, y);
+                }
+            }
         }
 
-        private void DrawTooltip(Graphics g, Rectangle client, HVNZone z, Func<double, string> formatPrice, Func<DateTime, string> formatTime, Point mouse)
+        private void DrawTooltip(Graphics g, Rectangle client, HVNZone z, double tickSize, Func<double, string> formatPrice, Func<DateTime, string> formatTime, Point mouse)
         {
             var c = CultureInfo.InvariantCulture;
             var lines = new List<string>
@@ -166,7 +189,14 @@ namespace HVNAbsorptionDetector.Visualization
                 $"{z.Id}  {(z.ProfileSource == ProfileType.Session ? "SESSION" : "ROLLING")} HVN" + (z.SessionId != null ? $"  [{z.SessionId}]" : string.Empty),
                 $"Zone    {formatPrice(z.LowerPrice)} - {formatPrice(z.UpperPrice)}  ({z.WidthTicks} ticks)",
                 $"Peak    {formatPrice(z.PeakPrice)}",
-                string.Format(c, "Volume  {0:N0}   RV {1:0.00}   Prom {2:0.00}", z.TotalVolume, z.RelativeVolume, z.Prominence),
+                z.NodeUpperTick >= z.NodeLowerTick && (z.NodeLowerTick != z.LowerTick || z.NodeUpperTick != z.UpperTick)
+                    ? $"Node    {formatPrice(z.NodeLowerTick * tickSize)} - {formatPrice(z.NodeUpperTick * tickSize)}  ({z.NodeUpperTick - z.NodeLowerTick + 1} ticks in the profile)"
+                    : "Node    same as the zone",
+                z.BuyVolume + z.SellVolume > 0
+                    ? string.Format(c, "Volume  {0:N0}   buy {1:N0} / sell {2:N0}  ({3:0}% {4})", z.TotalVolume, z.BuyVolume, z.SellVolume,
+                        100.0 * Math.Max(z.BuyVolume, z.SellVolume) / (z.BuyVolume + z.SellVolume), z.BuyVolume >= z.SellVolume ? "buyers" : "sellers")
+                    : string.Format(c, "Volume  {0:N0}   (no bid/ask split)", z.TotalVolume),
+                string.Format(c, "RV {0:0.00}   Prom {1:0.00}", z.RelativeVolume, z.Prominence),
                 string.Format(c, "Strength {0:0.00}   Rank {1}", z.Strength, z.Rank),
                 $"Status  {(z.IsEstablished ? "ESTABLISHED" : "candidate")}, {(z.IsActive ? "active" : "retired")}{(z.IsHeld ? ", HELD (below create threshold)" : string.Empty)}{(z.IsLocked ? ", LOCKED" : string.Empty)}",
                 $"Vol. from {(z.VolumeStartUtc.HasValue ? formatTime(z.VolumeStartUtc.Value) : "-")}  (lighter until established)",

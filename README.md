@@ -54,22 +54,25 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 | Session time zone | New York | Time zone for the Custom start/end times (New York, Chicago or UTC). It is DST-aware. |
 | Rolling profile: enabled | on | Build the rolling profile and rolling HVNs. |
 | Rolling lookback | 200 | Number of completed bars in the rolling window. |
+| Zone preset | Auto | Tick-based zone settings per instrument (§16.7). *Auto* picks ES or NQ from the symbol root (ES/MES, NQ/MNQ). Other symbols, and *Custom*, use the inputs marked *Custom preset*. |
 | Smoothing method | Triangular | Triangular, Box or None (see §4). |
-| Smoothing radius (ticks) | 3 | Kernel half-width. |
+| Smoothing radius (ticks, Custom preset) | 3 | Kernel half-width. The presets set it to 3 (ES) or 5 (NQ). |
 | Relative volume threshold | 1.5 | Minimum `PeakVolume / LocalAverageVolume`. |
 | Minimum prominence | 0.30 | Minimum `(Peak − Surrounding) / max(Surrounding, ε)`. |
-| Zone merge distance (ticks) | 2 | Zones separated by at most this many empty ticks are merged. |
+| Zone merge distance (ticks, Custom preset) | 2 | Zones separated by at most this many empty ticks are merged. Presets: 2 (ES), 4 (NQ). |
 | Minimum zone width (ticks) | 1 | Narrower zones are widened to this width. |
-| Local window half-width (ticks) | 20 | Neighbourhood for the local average and the surrounding volume. |
-| Zone boundary level | 0.5 | Zone edge at `Surrounding + f·(Peak − Surrounding)`. The default 0.5 gives the half-prominence width. |
+| Local window half-width (ticks, Custom preset) | 20 | Neighbourhood for the local average and the surrounding volume. Presets: 20 (ES), 80 (NQ). |
+| Zone boundary level | 0.5 | Node edge at `Surrounding + f·(Peak − Surrounding)`. The default 0.5 gives the half-prominence width. With the thin band this sets only the node's extent, which is used to track the zone. |
 | Confirmation bars | 3 | Number of consecutive completed-bar snapshots a zone needs before it becomes **established**. |
 | Retirement bars | 3 | Number of consecutive snapshots a zone can be missing before it is retired. |
+| Zone width | Thin band | *Thin band around the node's peak*: the zone drawn, and used by absorption, is the peak ± the band half-width. *Node shape in the profile*: the zone is the node's extent (the behaviour before 2026-12-21). §16.7. |
+| Band half-width (ticks, Custom preset) | 2 | Ticks each side of the peak. Presets: 2 (ES: 5 ticks, 1¼ points) and 3 (NQ: 7 ticks, 1¾ points). |
 | Keep zone while relative volume >= (hysteresis) | 1.2 | An **established** zone that no longer passes the relative-volume threshold above stays active while its node still reaches this value (§16.5). Set it equal to the relative volume threshold to turn this off. It is clamped to at most that threshold. |
 | Keep zone while prominence >= (hysteresis) | 0.15 | The same for prominence. Clamped to at most the minimum prominence. |
 | Maximum displayed zones | 12 | Cap on drawn zones. Only zones inside the visible price and time range count. Among those, active zones come first, then the strongest, then the most recently retired. |
 | Show candidate zones | off | Also draw unconfirmed zones (dashed, faint). |
 | Show retired zones | on | Draw zones that are no longer active (dotted, faded), from where their volume began to retirement. |
-| Show zone labels | on | Label at the right end: `S/R peak RV x P y`. |
+| Show zone labels | on | Label at the right end: `S/R peak volume | share%`. *Volume* is the raw volume inside the zone; *share* is the dominant side's part of its classified (buy + sell) volume, green for buyers and red for sellers. It is left out when the profile has no bid/ask split. RV and prominence are in the tooltip. |
 | Show status | on | Status block at the top-left, on a dark panel so bubbles behind it do not hide it. By default it is one absorption line plus anything that is wrong: live feed not receiving, data warnings, errors (§15.9). |
 | Status: show full diagnostics | off | Shows every status line instead: bar and zone counts, session template, data capability, live trade counters and order flow (§10.7), and the absorption revisit diagnostics (§15.9). Use it when calibrating. Only works while *Show status* is on. |
 | Live trades: enabled | on | Subscribe to `Symbol.NewLast` and run the Task 002 trade pipeline. Off = no subscription at all. |
@@ -116,6 +119,7 @@ Every completed bar goes through the same steps:
 12. **Rank.** `Strength = RelativeVolume × (1 + ln(1 + Prominence))`. The log damps very large prominences at volume gaps. Ties are broken by higher total volume, then lower price. Rank 1 is the strongest zone.
 
 The session **POC** is the level with the highest total volume. Ties go to the level nearest the middle of the range, then to the lower price.
+13. **Edges (pipeline).** With *Zone width = Thin band*, the zone's edges become `peak ± BandHalfWidthTicks`; otherwise they are the node's extent from step 9. The volume, buy/sell split and volume start are taken over those edges. The node's extent is kept as `NodeLowerTick..NodeUpperTick` and used to match the zone from bar to bar (§16.7).
 
 ## 5. Established-HVN protection (no look-ahead)
 
@@ -857,4 +861,33 @@ A mutation check broke the logic six ways, and every one was caught:
 
 The render probe checks the bearish and bullish markers' position, arrow direction and tooltip. All 237 unit tests, the smoke test and the render probe pass.
 
-**Using it on NQ.** The *Absorption preset* is *Auto* by default, so an NQ or MNQ chart uses the NQ column of §15.6 automatically. The HVN zone settings (§3) are not per instrument. They are in ticks and were chosen for ES, and NQ covers several times more ticks per session. Before trading NQ, check its zones on a chart. A larger smoothing radius and local window will probably be needed. The large-trade minimum size (100) is also an ES value: NQ trades fewer contracts, so start lower there.
+**Using it on NQ.** The *Absorption preset* is *Auto* by default, so an NQ or MNQ chart uses the NQ column of §15.6 automatically. Since 2026-12-21 the zone settings have an NQ preset too (§16.7). A large-trade minimum size of 100 also suits NQ: other traders' NQ charts show bubbles from about 110 contracts.
+
+### 16.7 Thin-band zones and the NQ zone preset
+
+**Why.** Zones drawn from the node's shape were 2–4 times wider, relative to price movement, than the HVN bands other traders use. Two reference charts (an NQ short and a long on another platform, 2026-12-20) both drew thin bands of even width at the node's key price. Absorption measures from the zone edges: a wide zone puts its far edge, and therefore confirmation, a long way from the node's price. The user also chose to focus on NQ.
+
+**Thin band (default).** The node is still found exactly as in §4 (steps 1–12), and its extent still decides how the zone is tracked: which detection matches which zone, establishment, hysteresis and retirement. Only the zone's edges change, to the peak price ± the band half-width. Those edges are drawn and used by the absorption engine (revisits, exit, confirmation and invalidation distances), and the label's volume and buy/sell share are taken over them. The peak can move inside a wide node without the zone changing identity; the band moves with it. *Zone width = Node shape in the profile* restores the previous edges.
+
+**Presets.** *Zone preset = Auto* applies:
+
+| Setting | ES / MES | NQ / MNQ |
+|---|---|---|
+| Smoothing radius | 3 ticks | 5 ticks |
+| Local window half-width | 20 ticks | 80 ticks (20 points) |
+| Zone merge distance | 2 ticks | 4 ticks |
+| Band half-width | 2 ticks (zone 1¼ points) | 3 ticks (zone 1¾ points) |
+
+NQ spreads its volume over roughly 4–5 times as many ticks as ES, so its window and smoothing are larger: with the ES values it would find many small, noisy nodes. Relative-volume, prominence and hysteresis thresholds are unitless and the same for both. Other symbols, and *Custom*, use the inputs. These are starting points, not calibrated. The status (*full diagnostics*) shows the values in use: `Zones: NQ preset | band ±3 ticks around the peak | smoothing 5, window ±80, merge 4 ticks`.
+
+**Labels.** `S 26,815.25  1,234 | 56%`: the peak price, the volume inside the zone, and the dominant side's share of it (green buyers, red sellers). The tooltip adds the buy and sell volume, the node's extent, RV and prominence.
+
+**Verification.** `ZoneBandTests.cs` (6 tests):
+- band edges are peak ± half-width, with the node kept;
+- the band changes no zone's id, node, peak, creation, establishment, retirement or held state;
+- a peak moving across a wide node keeps the same zone;
+- volume and buy/sell come from the band only;
+- held zones get the band too;
+- the presets, Custom, and normalization.
+
+Four deliberate bugs were each caught: tracking on bands, keep detections without a band, volume summed over the node, and edges ignoring the band. The smoke test checks that an MNQ chart gets the NQ preset, that *Custom* keeps the inputs, and the status line. The render probe shows the new label and tooltip. All 243 unit tests pass.

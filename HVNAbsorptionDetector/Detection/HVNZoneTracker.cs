@@ -119,7 +119,7 @@ namespace HVNAbsorptionDetector.Detection
                         continue;
 
                     var z = states[i].Zone;
-                    long overlap = Math.Min(z.UpperTick, d.UpperTick) - Math.Max(z.LowerTick, d.LowerTick) + 1;
+                    long overlap = Overlap(z.NodeLowerTick, z.NodeUpperTick, d.LowerTick, d.UpperTick); // node extents, not bands
                     if (overlap <= 0)
                         continue;
 
@@ -175,7 +175,7 @@ namespace HVNAbsorptionDetector.Detection
                     {
                         if (keepUsed[k])
                             continue;
-                        long overlap = Overlap(st.Zone.LowerTick, st.Zone.UpperTick, keepDetected[k].LowerTick, keepDetected[k].UpperTick);
+                        long overlap = Overlap(st.Zone.NodeLowerTick, st.Zone.NodeUpperTick, keepDetected[k].LowerTick, keepDetected[k].UpperTick);
                         long distance = Math.Abs(st.Zone.PeakTick - keepDetected[k].PeakTick);
                         if (overlap > 0 && (overlap > bestOverlap || (overlap == bestOverlap && distance < bestDistance)))
                         {
@@ -406,19 +406,26 @@ namespace HVNAbsorptionDetector.Detection
         private void ApplyDetection(ZoneState st, DetectedZone d, DateTime asOfUtc)
         {
             var z = st.Zone;
-            bool changed = z.LowerTick != d.LowerTick || z.UpperTick != d.UpperTick || z.PeakTick != d.PeakTick
-                           || !z.TotalVolume.Equals(d.TotalVolume) || !z.RelativeVolume.Equals(d.RelativeVolume)
+            long lower = d.BandLowerTick ?? d.LowerTick, upper = d.BandUpperTick ?? d.UpperTick;
+            double total = d.BandVolume ?? d.TotalVolume;
+            bool changed = z.LowerTick != lower || z.UpperTick != upper || z.PeakTick != d.PeakTick
+                           || z.NodeLowerTick != d.LowerTick || z.NodeUpperTick != d.UpperTick
+                           || !z.TotalVolume.Equals(total) || !z.BuyVolume.Equals(d.BandBuyVolume) || !z.SellVolume.Equals(d.BandSellVolume) || !z.RelativeVolume.Equals(d.RelativeVolume)
                            || !z.Prominence.Equals(d.Prominence) || z.Rank != d.Rank;
 
             st.Zone = z with
             {
-                LowerTick = d.LowerTick,
-                UpperTick = d.UpperTick,
+                LowerTick = lower,
+                UpperTick = upper,
                 PeakTick = d.PeakTick,
-                LowerPrice = normalizer.ToPrice(d.LowerTick),
-                UpperPrice = normalizer.ToPrice(d.UpperTick),
+                NodeLowerTick = d.LowerTick,
+                NodeUpperTick = d.UpperTick,
+                LowerPrice = normalizer.ToPrice(lower),
+                UpperPrice = normalizer.ToPrice(upper),
                 PeakPrice = normalizer.ToPrice(d.PeakTick),
-                TotalVolume = d.TotalVolume,
+                TotalVolume = total,
+                BuyVolume = d.BandBuyVolume,
+                SellVolume = d.BandSellVolume,
                 PeakVolume = d.PeakVolume,
                 RelativeVolume = d.RelativeVolume,
                 Prominence = d.Prominence,

@@ -66,6 +66,19 @@ namespace HVNAbsorptionDetector.Indicators
         public int RollingLookbackBars { get; set; } = 200;
 
         // ------------------------------------------------------------------ HVN detection
+        /// <summary>
+        /// Tick-based zone settings per instrument (smoothing radius, local window, merge distance, band half-width).
+        /// Auto picks ES or NQ from the symbol root; other symbols, and Custom, use the inputs marked "Custom preset".
+        /// </summary>
+        [InputParameter("Zone preset", 29, variants: new object[]
+        {
+            "Auto (from symbol root)", "AUTO",
+            "ES / MES", "ES",
+            "NQ / MNQ", "NQ",
+            "Custom (tick settings below)", "CUSTOM",
+        })]
+        public string ZonePreset { get; set; } = "AUTO";
+
         [InputParameter("Smoothing method", 30, variants: new object[]
         {
             "Triangular", SmoothingMethod.Triangular,
@@ -74,7 +87,7 @@ namespace HVNAbsorptionDetector.Indicators
         })]
         public SmoothingMethod SmoothingMethodSetting { get; set; } = SmoothingMethod.Triangular;
 
-        [InputParameter("Smoothing radius (ticks)", 31, 0, 50, 1, 0)]
+        [InputParameter("Smoothing radius (ticks, Custom preset)", 31, 0, 50, 1, 0)]
         public int SmoothingRadiusTicks { get; set; } = 3;
 
         [InputParameter("Relative volume threshold", 32, 1.0, 50.0, 0.05, 2)]
@@ -83,13 +96,13 @@ namespace HVNAbsorptionDetector.Indicators
         [InputParameter("Minimum prominence", 33, 0.0, 50.0, 0.05, 2)]
         public double MinProminence { get; set; } = 0.30;
 
-        [InputParameter("Zone merge distance (ticks)", 34, 0, 100, 1, 0)]
+        [InputParameter("Zone merge distance (ticks, Custom preset)", 34, 0, 100, 1, 0)]
         public int MergeDistanceTicks { get; set; } = 2;
 
         [InputParameter("Minimum zone width (ticks)", 35, 1, 100, 1, 0)]
         public int MinZoneWidthTicks { get; set; } = 1;
 
-        [InputParameter("Local window half-width (ticks)", 36, 2, 1000, 1, 0)]
+        [InputParameter("Local window half-width (ticks, Custom preset)", 36, 2, 1000, 1, 0)]
         public int LocalWindowTicks { get; set; } = 20;
 
         [InputParameter("Zone boundary level (fraction of prominence)", 37, 0.05, 0.95, 0.05, 2)]
@@ -106,6 +119,17 @@ namespace HVNAbsorptionDetector.Indicators
 
         [InputParameter("Retirement bars (missing before retire)", 41, 1, 500, 1, 0)]
         public int RetirementBars { get; set; } = 3;
+
+        /// <summary>Edges drawn and used by absorption. The node's own extent is still used to track the zone.</summary>
+        [InputParameter("Zone width", 42, variants: new object[]
+        {
+            "Thin band around the node's peak", ZoneWidthMode.FixedBand,
+            "Node shape in the profile", ZoneWidthMode.ProfileShape,
+        })]
+        public ZoneWidthMode ZoneWidthSetting { get; set; } = ZoneWidthMode.FixedBand;
+
+        [InputParameter("Band half-width (ticks, Custom preset)", 43, 0, 100, 1, 0)]
+        public int BandHalfWidthTicks { get; set; } = 2;
 
         // ------------------------------------------------------------------ Display
         [InputParameter("Maximum displayed zones", 50, 1, 200, 1, 0)]
@@ -230,6 +254,7 @@ namespace HVNAbsorptionDetector.Indicators
         private HVNPipeline? pipeline;
         private TickNormalizer? normalizer;
         private string sessionName = string.Empty;
+        private string zoneSetup = string.Empty;
         private DateTime lastProcessedOpenUtc = DateTime.MinValue;
         private bool capabilityLogged;
 
@@ -322,7 +347,7 @@ namespace HVNAbsorptionDetector.Indicators
                         throw new InvalidOperationException("Indicator has no symbol.");
 
                     normalizer = new TickNormalizer(symbol.TickSize);
-                    var settings = BuildSettings();
+                    var settings = BuildSettings(symbol.Root);
                     var session = SessionTemplates.Create(settings, symbol.Root);
                     sessionName = session.Name;
                     pipeline = new HVNPipeline(settings, normalizer, session);
@@ -883,8 +908,9 @@ namespace HVNAbsorptionDetector.Indicators
             return ProfileBarData.Create(bar.TimeLeft, bar.TimeRight, raw, normalizer!);
         }
 
-        private HVNSettings BuildSettings()
-            => new HVNSettings
+        private HVNSettings BuildSettings(string? root)
+        {
+            var s = new HVNSettings
             {
                 SessionProfileEnabled = SessionProfileEnabled,
                 SessionTemplate = SessionTemplateSetting,
@@ -910,7 +936,19 @@ namespace HVNAbsorptionDetector.Indicators
                 ShowRetiredZones = ShowRetiredZones,
                 ShowLabels = ShowLabels,
                 ShowStatus = ShowStatus,
-            }.Normalized();
+                ZoneWidthMode = ZoneWidthSetting,
+                BandHalfWidthTicks = BandHalfWidthTicks,
+            };
+
+            string? presetRoot = ZonePreset == "CUSTOM" ? null : ZonePreset == "AUTO" ? root : ZonePreset;
+            string presetName = HVNSettings.HasInstrumentPreset(presetRoot) ? (presetRoot ?? string.Empty).Trim().ToUpperInvariant() + " preset" : "Custom settings";
+            s = s.WithInstrumentPreset(presetRoot).Normalized();
+            zoneSetup = string.Format(CultureInfo.InvariantCulture, "Zones: {0} | {1} | smoothing {2}, window \u00B1{3}, merge {4} ticks",
+                presetName,
+                s.ZoneWidthMode == ZoneWidthMode.FixedBand ? "band \u00B1" + s.BandHalfWidthTicks.ToString(CultureInfo.InvariantCulture) + " ticks around the peak" : "node shape, edge at " + s.BoundaryFraction.ToString("0.00", CultureInfo.InvariantCulture),
+                s.SmoothingRadiusTicks, s.LocalWindowTicks, s.MergeDistanceTicks);
+            return s;
+        }
 
         private TradeFlowSettings BuildTradeFlowSettings()
             => new TradeFlowSettings
@@ -940,6 +978,7 @@ namespace HVNAbsorptionDetector.Indicators
             lines.Add(string.Format(c, "HVN | {0} completed bars | {1} | {2}", p.ProcessedBars, sessionPart, rollingPart));
             if (p.Session != null)
                 lines.Add("Session template: " + sessionName);
+            lines.Add(zoneSetup);
 
             int warningsFrom = lines.Count;
             if (capability.AggressorStatus == CapabilityStatus.Available)

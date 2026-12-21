@@ -93,8 +93,8 @@ namespace HVNAbsorptionDetector.Detection
                 {
                     var sessionDistribution = Session.Profile.ToDistribution();
                     LastSessionDetection = Detector.Detect(sessionDistribution);
-                    Tracker.Update(ProfileType.Session, WithVolumeStart(LastSessionDetection.Zones, Session.Profile), asOf, r.Session?.Id,
-                        KeepDetector?.Detect(sessionDistribution).Zones);
+                    Tracker.Update(ProfileType.Session, Enrich(LastSessionDetection.Zones, Session.Profile), asOf, r.Session?.Id,
+                        KeepZones(sessionDistribution, Session.Profile));
                     lastSessionUpdateUtc = asOf;
                 }
             }
@@ -104,21 +104,58 @@ namespace HVNAbsorptionDetector.Detection
                 Rolling.AddCompletedBar(bar);
                 var rollingDistribution = Rolling.Profile.ToDistribution();
                 LastRollingDetection = Detector.Detect(rollingDistribution);
-                Tracker.Update(ProfileType.Rolling, WithVolumeStart(LastRollingDetection.Zones, Rolling.Profile), asOf, null,
-                    KeepDetector?.Detect(rollingDistribution).Zones);
+                Tracker.Update(ProfileType.Rolling, Enrich(LastRollingDetection.Zones, Rolling.Profile), asOf, null,
+                    KeepZones(rollingDistribution, Rolling.Profile));
             }
 
             return true;
         }
 
-        /// <summary>Adds each zone's volume start: the first bar of the profile that traded inside it.</summary>
-        private static IReadOnlyList<DetectedZone> WithVolumeStart(IReadOnlyList<DetectedZone> zones, VolumeProfile profile)
+        /// <summary>Zones at the keep (hysteresis) thresholds, with the same edges as full detections; null when hysteresis is off.</summary>
+        private IReadOnlyList<DetectedZone>? KeepZones(VolumeDistribution distribution, VolumeProfile profile)
+            => KeepDetector == null ? null : Enrich(KeepDetector.Detect(distribution).Zones, profile);
+
+        /// <summary>
+        /// Adds each zone's edges (a fixed band around the peak, or the node itself), the volume and buy/sell split over them,
+        /// and the volume start: the first bar of the profile that traded inside them.
+        /// </summary>
+        private IReadOnlyList<DetectedZone> Enrich(IReadOnlyList<DetectedZone> zones, VolumeProfile profile)
         {
             if (zones.Count == 0)
                 return zones;
             var result = new DetectedZone[zones.Count];
             for (int i = 0; i < zones.Count; i++)
-                result[i] = zones[i] with { VolumeStartUtc = profile.FirstTradedUtc(zones[i].LowerTick, zones[i].UpperTick) };
+            {
+                var d = zones[i];
+                long lower = d.LowerTick, upper = d.UpperTick;
+                if (Settings.ZoneWidthMode == ZoneWidthMode.FixedBand)
+                {
+                    lower = d.PeakTick - Settings.BandHalfWidthTicks;
+                    upper = d.PeakTick + Settings.BandHalfWidthTicks;
+                }
+
+                double total = 0, buy = 0, sell = 0;
+                for (long t = lower; t <= upper; t++)
+                {
+                    if (profile.TryGetLevel(t, out var level))
+                    {
+                        total += level.Total;
+                        buy += level.Buy;
+                        sell += level.Sell;
+                    }
+                }
+
+                result[i] = d with
+                {
+                    BandLowerTick = lower,
+                    BandUpperTick = upper,
+                    BandVolume = total,
+                    BandBuyVolume = buy,
+                    BandSellVolume = sell,
+                    VolumeStartUtc = profile.FirstTradedUtc(lower, upper),
+                };
+            }
+
             return result;
         }
     }
