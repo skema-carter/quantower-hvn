@@ -21,7 +21,7 @@
     <Version>0.1.0</Version>
 
     <QuantowerPath Condition="'$(QuantowerPath)' == ''">C:\Quantower</QuantowerPath>
-    <QuantowerVersion Condition="'$(QuantowerVersion)' == ''">v1.147.14</QuantowerVersion>
+    <QuantowerVersion Condition="'$(QuantowerVersion)' == ''">v1.147.17</QuantowerVersion>
     <QuantowerBin>$(QuantowerPath)\TradingPlatform\$(QuantowerVersion)\bin</QuantowerBin>
 
     <!-- Build straight into Quantower's custom indicator folder (same convention as the Quantower Algo template). -->

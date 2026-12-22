@@ -20,7 +20,7 @@ Out of scope everywhere so far: alerts and notifications, ML, order execution, p
 
 | Item | Value |
 |---|---|
-| Quantower | v1.147.14 (built and verified against `C:\Quantower\TradingPlatform\v1.147.14\bin\TradingPlatform.BusinessLayer.dll`) |
+| Quantower | v1.147.17 since 2026-12-22 (Quantower updated itself and removed v1.147.14; everything was rebuilt and re-verified against `C:\Quantower\TradingPlatform\v1.147.17\bin\TradingPlatform.BusinessLayer.dll`). Earlier tasks were verified on v1.147.14. Quantower updates itself; if the build cannot find the DLL, pass `-p:QuantowerVersion=<folder name>`. |
 | Target framework | `net10.0-windows`. Quantower 1.147 runs on .NET 10, and its API assembly targets `.NETCoreApp v10.0` |
 | SDK to build | **.NET 10 SDK** |
 | IDE | **Visual Studio 2026**, or the `dotnet` CLI. Visual Studio 2022 cannot target .NET 10, so it cannot build this project as configured |
@@ -724,7 +724,7 @@ Added after Task 003, so that order flow and absorption signals can be read on t
   - The bubble sits at the trade's time and its volume-weighted average price.
   - **Green** = aggressive buy (lifted the offer). **Red** = aggressive sell (hit the bid). **Grey** = no side.
   - The area is proportional to size, so 4× the minimum gives 2× the radius, capped at 15 px × scale (60 px at the default scale of 4).
-  - The size is written inside bubbles of radius 10 px or more.
+  - The size is written inside bubbles of radius 10 px or more. Since 2026-12-22 the numbers are drawn after every circle, so a later bubble never covers one. Where two numbers would collide, only the bigger trade's is drawn; hover the other bubble to see its size (`BubbleLabelLayout`, tests `BubbleLabelLayoutTests`, render probe `probe.overlap.png`).
   - A **sweep** across several prices also gets a thin vertical line over the swept range.
 - **Hover** a bubble to see the side, size, average price, swept range, number of prints and time (chart time zone, milliseconds).
 - **Bounds:** the newest 5 000 large trades are kept, and at most 1 500 visible bubbles are drawn per frame (the most recent).

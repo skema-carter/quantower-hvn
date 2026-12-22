@@ -39,6 +39,7 @@ namespace HVNAbsorptionDetector.Visualization
         private readonly Font bubbleFont = new Font("Segoe UI", 7f, FontStyle.Bold);
         private readonly Font tooltipFont = new Font("Consolas", 8f, FontStyle.Regular);
         private readonly SolidBrush bubbleText = new SolidBrush(Color.FromArgb(240, 255, 255, 255));
+        private readonly SolidBrush labelShadow = new SolidBrush(Color.FromArgb(200, 0, 0, 0));
         private readonly SolidBrush tooltipBack = new SolidBrush(Color.FromArgb(225, 24, 26, 32));
         private readonly Pen tooltipBorder = new Pen(Color.FromArgb(200, 120, 120, 140), 1f);
         private readonly SolidBrush tooltipText = new SolidBrush(Color.FromArgb(235, 235, 235));
@@ -78,6 +79,8 @@ namespace HVNAbsorptionDetector.Visualization
             var previousSmoothing = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             LargeTrade? hovered = null;
+            var labels = new List<BubbleLabel>();
+            var labelTexts = new List<string>();
             try
             {
                 foreach (var t in visible)
@@ -101,11 +104,26 @@ namespace HVNAbsorptionDetector.Visualization
                         g.DrawEllipse(outline, x - r, y - r, 2 * r, 2 * r);
 
                     if (r >= 10f)
-                        g.DrawString(t.Quantity.ToString("0", CultureInfo.InvariantCulture), bubbleFont, bubbleText, x, y, centered);
+                    {
+                        string text = t.Quantity.ToString("0", CultureInfo.InvariantCulture);
+                        SizeF size = g.MeasureString(text, bubbleFont);
+                        labels.Add(new BubbleLabel(x - size.Width / 2f, y - size.Height / 2f, size.Width, size.Height, t.Quantity));
+                        labelTexts.Add(text);
+                    }
 
                     float dx = mouse.X - x, dy = mouse.Y - y;
                     if (dx * dx + dy * dy <= Math.Max(r, 4f) * Math.Max(r, 4f))
                         hovered = t;
+                }
+
+                // Numbers after every circle, so no later bubble covers them; a smaller trade's number is skipped
+                // where it would run into a bigger one's.
+                foreach (int i in BubbleLabelLayout.Choose(labels))
+                {
+                    var l = labels[i];
+                    float cx = l.Left + l.Width / 2f, cy = l.Top + l.Height / 2f;
+                    g.DrawString(labelTexts[i], bubbleFont, labelShadow, cx + 1f, cy + 1f, centered);
+                    g.DrawString(labelTexts[i], bubbleFont, bubbleText, cx, cy, centered);
                 }
             }
             finally
@@ -312,6 +330,7 @@ namespace HVNAbsorptionDetector.Visualization
             bubbleFont.Dispose();
             tooltipFont.Dispose();
             bubbleText.Dispose();
+            labelShadow.Dispose();
             tooltipBack.Dispose();
             tooltipBorder.Dispose();
             tooltipText.Dispose();

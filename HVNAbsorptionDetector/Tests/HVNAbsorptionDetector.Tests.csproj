@@ -20,6 +20,7 @@
     <Compile Include="..\Detection\**\*.cs" Link="Core\Detection\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\Configuration\**\*.cs" Link="Core\Configuration\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\Absorption\**\*.cs" Link="Core\Absorption\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\Visualization\BubbleLabelLayout.cs" Link="Core\Visualization\BubbleLabelLayout.cs" />
     <Compile Include="..\Visualization\ZoneDisplaySelector.cs" Link="Core\Visualization\ZoneDisplaySelector.cs" />
   </ItemGroup>
 
