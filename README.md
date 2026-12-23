@@ -6,9 +6,10 @@ A Quantower indicator for CME futures (ES first). It is built in milestones:
 |---|---|---|
 | **001 — HVN profile engine** | Builds **session** and **rolling** volume profiles from completed 1-minute bars, detects **High Volume Nodes (HVNs)**, merges them into zones and draws them. Session zones are blue, rolling zones purple. | Done; visually verified 2026-12-11 |
 | **002 — Live bid/ask trade processing** | Receives individual live trades (`Symbol.NewLast`), normalizes them, queues them thread-safely, removes duplicates and aggregates buy/sell/unknown volume and delta per price and over rolling 1/5/15/30/60 s windows. Reports live data quality. | Done; live-tested on ES 2026-12-12 (live bid/ask AVAILABLE) |
-| **003 — HVN absorption detection engine** | Detects **inferred absorption** when price revisits an established HVN zone. It raises early **absorption candidates** (bullish or bearish) and then **confirmed rejections** in a separate confirmation stage, under a deterministic per-interaction state machine (§15). | Implemented and unit-tested; live test pending |
+| **003 — HVN absorption detection engine** | Detects **inferred absorption** when price revisits an established HVN zone. It raises early **absorption candidates** (bullish or bearish) and then **confirmed rejections** in a separate confirmation stage, under a deterministic per-interaction state machine (§15). | Done; live-tested on ES 2026-12-16 to 18 and NQ 2026-12-21 to 22 (§15.13). Thresholds still being calibrated |
+| **Large-trade bubbles + absorption markers** | Draws large aggressive live trades as bubbles at their time and price, and absorption candidates/confirmations as markers (§16). | Done; working live on ES and NQ (§16) |
 
-| **Large-trade bubbles + absorption markers** | Draws large aggressive live trades as bubbles at their time and price, and absorption candidates/confirmations as markers (§16). | Implemented and render-tested offline; live test pending |
+**Current release: v1.0.0.** To install it on a trading PC without building anything, see §2.1.
 
 Out of scope everywhere so far: alerts and notifications, ML, order execution, position sizing. Level 2 (market depth) comes in a later milestone.
 
@@ -43,6 +44,39 @@ dotnet test  HVNAbsorptionDetector\Tests\HVNAbsorptionDetector.Tests.csproj
 **In Quantower:** restart Quantower, or wait for it to pick up the new script. Open a chart for **ES** (front month) on **1 minute** and choose *Indicators → search "HVN Absorption Detector"*. The indicator turns on volume analysis (price levels) for the chart history itself. The status line shows `loading volume analysis… N%` until the data is ready.
 
 **Uninstall:** delete `C:\Quantower\Settings\Scripts\Indicators\HVNAbsorptionDetector\`.
+
+### 2.1 Install on a trading PC (no build needed)
+
+Each release on GitHub (*Releases*, on the right of the repository page) has a ready-built `HVNAbsorptionDetector-vX.Y.Z.zip`. Nothing needs to be built on the trading PC. v1.0.0 was built and tested against Quantower v1.147.17; Quantower updates itself, and if a later Quantower version ever fails to load the indicator, a rebuilt release will be needed.
+
+**With the installer (recommended).** Close Quantower, open **PowerShell** and paste these two lines:
+
+```powershell
+iwr https://raw.githubusercontent.com/skema-carter/quantower-hvn/master/install.ps1 -OutFile $env:TEMP\hvn-install.ps1 -UseBasicParsing
+powershell -ExecutionPolicy Bypass -File $env:TEMP\hvn-install.ps1
+```
+
+The installer (`install.ps1` in this repository):
+
+- finds Quantower in `C:\Quantower`, `D:\Quantower` or `%USERPROFILE%\Quantower`; anywhere else, add `-QuantowerPath <folder>`;
+- stops if Quantower is still running;
+- downloads the latest release, or uses `-Zip <file>` if you already downloaded it;
+- backs up an installed copy to `%LOCALAPPDATA%\HVNAbsorptionDetector\backups\<date-time>`, outside the Indicators folder, because Quantower would load a copy left inside it;
+- copies the indicator to `<Quantower>\Settings\Scripts\Indicators\HVNAbsorptionDetector\` and prints the installed version.
+
+Run the same two lines again to update to a newer release.
+
+**By hand.** Download the zip from the latest release. Close Quantower. Create `C:\Quantower\Settings\Scripts\Indicators\HVNAbsorptionDetector\` and put `HVNAbsorptionDetector.dll` (and the `.pdb`) from the zip in it.
+
+**First use on the new PC.**
+
+1. Start Quantower and log in to the data connection. Bid/ask (aggressor) data is needed; Rithmic was verified (§12).
+2. Open the instrument (NQ front month), a time chart (30 s or 1 min), and add *Indicators → HVN Absorption Detector*.
+3. The defaults are the ones used in testing: zone preset, absorption preset and bubble minimum are all automatic from the symbol, rejections are off, and the status is the compact line. Settings saved on another PC's charts do not carry over.
+4. Add it **before the open**. Bubbles and absorption come from live trades only, and the engine needs 60 s of trades before it can signal. Changing a setting restarts the counts.
+5. To check the build, turn on *Status: show full diagnostics*: the first line starts with `HVN v1.0.0`.
+
+**Session reports.** At the end of a session, turn on *Status: show full diagnostics* (this does not reset anything) and take a screenshot of the chart with the whole status block. The *Absorption*, *Revisits*, *Absorption blocked by* and *Large trades* lines are what calibration needs. Turn diagnostics off again for trading.
 
 ## 3. Configuration
 
@@ -209,6 +243,7 @@ The indicator measures what the provider actually delivers. It reports the resul
 
 ```
 HVNAbsorptionDetector.sln
+install.ps1                         Installer/updater for a trading PC: downloads the latest release (§2.1)
 HVNAbsorptionDetector/
   HVNAbsorptionDetector.csproj      Quantower indicator (net10.0-windows)
   Indicators/HVNAbsorptionIndicator.cs   Quantower integration: IVolumeAnalysisIndicator, inputs, feed, painting
@@ -696,13 +731,25 @@ Run them the same way as before: `dotnet test HVNAbsorptionDetector\Tests\HVNAbs
 - No stale check: 1 failed.
 - No disarm after a data failure: 1 failed. The test for this case was added because the first run did not catch this bug.
 
-### 15.13 Live test procedure (manual, not yet done)
+### 15.13 Live test procedure (manual; done, results below)
 
 1. Build and deploy (§2) and restart Quantower. Open ES, 1-minute, and add the indicator. Turn on *Status: show full diagnostics* for this test. The status shows `Absorption (ES): waiting for live trades`, then the counts line once trades flow.
 2. During active trading, watch for `open` to rise when price re-enters a drawn, established (solid) zone from outside. It should fall back to 0 when price leaves. *Revisits* should go up by one each time, and *Last revisit* should name that zone and, once price leaves, why no candidate was produced.
 3. When a candidate appears, `last: BEAR candidate 5xxx.xx @ hh:mm:ss` (or BULL) is shown. Within 2 minutes it either confirms (`BEAR confirmed …`), or the expired/invalidated counts rise.
 4. Change a setting. All counts restart from 0.
 5. Record the number of revisits, candidates and confirmations per session, and the *blocked by* counts. Use these numbers to calibrate the presets.
+
+**Results (Rithmic, 30 s charts, times in chart time, Pacific).** Task 003 was marked complete on 2026-12-22.
+
+| Date | Instrument | What was seen |
+|---|---|---|
+| 2026-12-16 | ES | Live data healthy, both zones held. 0 candidates in about 13 minutes. Revisit diagnostics were added in response (§15.9). |
+| 2026-12-18 (morning) | ES | 22 revisits, 0 candidates. Blocked by: low relative volume 12, too short 6, low volume 2, no imbalance 2. A fast wick rejection ended "too short" (under 5 s). The minimum time was lowered to 3 s and the rejection signal added (§16.6). |
+| 2026-12-18 (later) | ES | 62 revisits, 4 bullish candidates, 1 confirmed (11:14 at 7,358). Blocked by: low relative volume 16, too short 10. |
+| 2026-12-21 | NQ | Thin-band NQ zones drawn as intended (§16.7). 0 candidates during a slow midday. No bubbles all morning at a minimum of 100, which led to the automatic minimum of 40 (§16.8). |
+| 2026-12-22 | NQ | BULL candidate at 27,697.25 (08:42:58) on the session zone at 27,700, confirmed at 27,699.00 (08:43:06), 8 s later. Price then rose to about 27,727 within about 12 minutes. About a dozen bubbles an hour at the automatic minimum of 40. |
+
+Steps 1 to 4 behaved as described. Revisits were counted, and the last revisit named its zone and why no signal was produced. Candidates confirmed or expired within the window, and counts restarted after a settings change (also confirmed in the Task 002 test, §12). Step 5, calibration, continues from session reports (§2.1): the thresholds are not final, and one confirmed NQ signal says nothing yet about reliability.
 
 ---
 

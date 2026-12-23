@@ -280,6 +280,9 @@ namespace HVNAbsorptionDetector.Indicators
             public int WarningsFrom { get; }
         }
 
+        /// <summary>Release version, shown in the full diagnostics status so session reports can be matched to a build.</summary>
+        public const string ReleaseVersion = "1.0.0";
+
         public HVNAbsorptionIndicator()
             : base()
         {
@@ -984,7 +987,7 @@ namespace HVNAbsorptionDetector.Indicators
                 ? "Rolling: off"
                 : string.Format(c, "Rolling {0}: {1} HVN", p.Rolling.LookbackBars,
                     active.Count(z => z.ProfileSource == ProfileType.Rolling && z.IsEstablished));
-            lines.Add(string.Format(c, "HVN | {0} completed bars | {1} | {2}", p.ProcessedBars, sessionPart, rollingPart));
+            lines.Add(string.Format(c, "HVN v{0} | {1} completed bars | {2} | {3}", ReleaseVersion, p.ProcessedBars, sessionPart, rollingPart));
             if (p.Session != null)
                 lines.Add("Session template: " + sessionName);
             lines.Add(zoneSetup);
